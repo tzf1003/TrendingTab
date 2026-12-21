@@ -1037,7 +1037,7 @@ private struct AnalysisConversationView: View {
                         intro(itemID: row.id, isStreaming: session.isStreaming)
                     }
                     ForEach(session.messages) { message in
-                        if !message.text.isEmpty {
+                        if !message.text.isEmpty || (message.isIncomplete && !message.evidenceIDs.isEmpty) {
                             messageView(message, itemID: row.id)
                         }
                     }
@@ -1267,23 +1267,32 @@ private struct AnalysisConversationView: View {
     private func messageView(_ message: AnalysisChatMessage, itemID: String) -> some View {
         let isUser = if case .user = message.role { true } else { false }
         let citations = browserTools.evidence.citations(in: message.text, itemID: itemID, allowedEvidenceIDs: message.evidenceIDs)
+        let showMaterials = message.isIncomplete && citations.valid.isEmpty
+        let sources = showMaterials ? Array(browserTools.evidence.records.filter {
+            $0.itemID == itemID && message.evidenceIDs.contains($0.id)
+        }.suffix(6)) : citations.valid
+        let hasText = !message.text.isEmpty
         return VStack(alignment: .leading, spacing: 6) {
-            Label(isUser ? "你" : "AI", systemImage: isUser ? "person.crop.circle" : "sparkles")
+            Label(isUser ? "你" : (message.isIncomplete && hasText ? "AI · 部分回答" : "AI"),
+                  systemImage: isUser ? "person.crop.circle" : "sparkles")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(isUser ? Color.secondary : AppTheme.accent)
                 .accessibilityAddTraits(.isHeader)
-            Text(message.text)
-                .font(.system(size: 15))
-                .lineSpacing(4)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+            if hasText {
+                Text(message.text)
+                    .font(.system(size: 15))
+                    .lineSpacing(4)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let coverage = message.initialPage {
                 Label(pageDescription(coverage), systemImage: coverage == .unavailable ? "doc.badge.ellipsis" : "doc.text")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if !isUser && !citations.valid.isEmpty {
+            if !isUser && !sources.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(citations.valid) { source in
+                    if showMaterials { Text("已收集的资料").font(.caption).foregroundStyle(.secondary) }
+                    ForEach(sources) { source in
                         Button { openSource(source.url) } label: {
                             HStack(alignment: .top, spacing: 6) {
                                 Text("[\(source.id)]").monospaced()
@@ -1292,6 +1301,10 @@ private struct AnalysisConversationView: View {
                                         .lineLimit(2).multilineTextAlignment(.leading)
                                     Text("\(source.level.rawValue) · \(source.capturedAt.formatted(date: .abbreviated, time: .shortened))")
                                         .font(.caption).foregroundStyle(.secondary)
+                                    if showMaterials && !source.excerpt.isEmpty {
+                                        Text(source.excerpt).lineLimit(3).multilineTextAlignment(.leading)
+                                            .font(.callout).foregroundStyle(.primary)
+                                    }
                                 }
                                 Spacer(minLength: 0)
                                 Image(systemName: "arrow.up.right.square")

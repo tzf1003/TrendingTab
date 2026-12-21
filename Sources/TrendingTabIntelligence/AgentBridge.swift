@@ -118,6 +118,7 @@ public actor AgentBridge {
         let tools: [AgentToolName]
         let mcpServers: [AgentMCPServer]
         let ephemeral: Bool
+        let continueResearch: Bool
         let limits: Limits
     }
     private struct CancelParams: Encodable { let runID: String }
@@ -190,7 +191,8 @@ public actor AgentBridge {
 
     public func run(sessionID: String, connection: AIConnection, credential: String,
                     prompt: String, system: String, headers: [String: String] = [:], history: [AIMessage] = [], tools: [AgentToolName] = [], mcpServers: [AgentMCPServer] = [], ephemeral: Bool = false,
-                    lane: AgentTaskCoordinator.Lane = .foreground, maxModelRequests: Int = 12) async throws -> AsyncThrowingStream<AgentStreamEvent, Error> {
+                    continueResearch: Bool = false, lane: AgentTaskCoordinator.Lane = .foreground,
+                    maxModelRequests: Int = 12) async throws -> AsyncThrowingStream<AgentStreamEvent, Error> {
         guard AIRequestHeaders.valid(headers) else { throw AIRequestHeaders.ValidationError.invalid }
         guard (1...12).contains(maxModelRequests) else { throw AgentBridgeError.protocolViolation }
         let permit = try await coordinator.acquire(lane)
@@ -216,7 +218,7 @@ public actor AgentBridge {
             try send(Request(id: requestID, method: "run", params: RunParams(
                 runID: runID, sessionID: sessionID, connection: connection,
                 apiKey: credential, prompt: prompt, system: system, headers: headers, history: history, tools: tools, mcpServers: mcpServers,
-                ephemeral: ephemeral, limits: RunParams.Limits(maxRequests: maxModelRequests))))
+                ephemeral: ephemeral, continueResearch: continueResearch, limits: RunParams.Limits(maxRequests: maxModelRequests))))
         } catch {
             finishRun(runID, error: error)
         }

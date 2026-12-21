@@ -34,11 +34,14 @@ const server = createServer(async (request, response) => {
   const chunk = (data) => response.write(`data: ${JSON.stringify(data)}\n\n`);
   if (body.includes("预算内完成研究")) {
     const payload = JSON.parse(body);
+    const resume = body.includes("补全结论");
+    const truncated = resume && !body.includes("已核对");
+    const answer = resume ? (truncated ? "已核对" : "已核对原文 [E1]") :
+      body.includes("预算追问") ? "追问完成" : "依据已有材料完成研究";
     const isResponses = request.url?.includes("/responses");
     const isAnthropic = request.url?.includes("/messages");
     if (isResponses || isAnthropic) {
       const useTool = !!payload.tools?.length && !body.includes("预算追问");
-      const answer = body.includes("预算追问") ? "追问完成" : "依据已有材料完成研究";
       if (isResponses) {
         const item = useTool
           ? { id: `fc-${requests.length}`, type: "function_call", call_id: `call-${requests.length}`, name: "open_ai_page", arguments: '{"url":"https://example.com/"}', status: "completed" }
@@ -48,14 +51,17 @@ const server = createServer(async (request, response) => {
         if (useTool) chunk({ type: "response.function_call_arguments.delta", output_index: 0, delta: item.arguments });
         else chunk({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: answer });
         chunk({ type: "response.output_item.done", output_index: 0, item });
-        chunk({ type: "response.completed", response: { id: "resp-budget", status: "completed", output: [item], usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } } });
+        const limited = !useTool && truncated;
+        chunk({ type: limited ? "response.incomplete" : "response.completed", response: { id: "resp-budget",
+          status: limited ? "incomplete" : "completed", incomplete_details: limited ? {reason: "max_output_tokens"} : null,
+          output: [item], usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } } });
       } else {
         const send = (value) => response.write(`event: ${value.type}\ndata: ${JSON.stringify(value)}\n\n`);
         send({ type: "message_start", message: { id: "msg-budget", type: "message", role: "assistant", model: "mock-model", content: [], usage: { input_tokens: 5, output_tokens: 0 } } });
         send({ type: "content_block_start", index: 0, content_block: useTool ? { type: "tool_use", id: `call-${requests.length}`, name: "open_ai_page", input: {} } : { type: "text", text: "" } });
         send({ type: "content_block_delta", index: 0, delta: useTool ? { type: "input_json_delta", partial_json: '{"url":"https://example.com/"}' } : { type: "text_delta", text: answer } });
         send({ type: "content_block_stop", index: 0 });
-        send({ type: "message_delta", delta: { stop_reason: useTool ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 3 } });
+        send({ type: "message_delta", delta: { stop_reason: useTool ? "tool_use" : (truncated ? "max_tokens" : "end_turn"), stop_sequence: null }, usage: { output_tokens: 3 } });
         send({ type: "message_stop" });
       }
       response.end();
@@ -64,11 +70,14 @@ const server = createServer(async (request, response) => {
     if (body.includes("预算追问")) {
       assert.ok(payload.tools?.length, "后续追问应恢复工具");
       chunk({ id: "budget-followup", object: "chat.completion.chunk", created: 1, model: "mock-model", choices: [{ index: 0, delta: { role: "assistant", content: "追问完成" }, finish_reason: "stop" }] });
-    } else if (payload.tools?.length) {
+    } else if (payload.tools?.length && !body.includes("探测输出上限")) {
       chunk({ id: "budget", object: "chat.completion.chunk", created: 1, model: "mock-model", choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: `call-${requests.length}`, type: "function", function: { name: "open_ai_page", arguments: '{"url":"https://example.com/"}' } }] }, finish_reason: null }] });
       chunk({ id: "budget", object: "chat.completion.chunk", created: 1, model: "mock-model", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] });
     } else {
-      chunk({ id: "budget", object: "chat.completion.chunk", created: 1, model: "mock-model", choices: [{ index: 0, delta: { role: "assistant", content: "依据已有材料完成研究" }, finish_reason: "stop" }] });
+      const completion = truncated ? 1200 : 8;
+      chunk({ id: "budget", object: "chat.completion.chunk", created: 1, model: "mock-model",
+        choices: [{ index: 0, delta: { role: "assistant", content: answer }, finish_reason: truncated ? "length" : "stop" }],
+        usage: { prompt_tokens: 12000, completion_tokens: completion, total_tokens: 12000 + completion } });
     }
     response.end("data: [DONE]\n\n");
     return;
@@ -238,6 +247,41 @@ try {
   assert.equal(mixedUsage.modelRequests, 2);
   assert.equal(mixedUsage.estimatedUsage, true);
   assert.ok(mixedUsage.accountedTokens > 15);
+  // Connection probes also run with a tool in an ephemeral session. They must
+  // report a token limit faithfully instead of attempting a research answer.
+  const probeStart = requests.length;
+  send({ jsonrpc: "2.0", id: "probe", method: "run", params: { runID: "probe", sessionID: "probe",
+    connection, apiKey: "fixture", prompt: "预算内完成研究，补全结论，探测输出上限", tools: ["open_ai_page"], ephemeral: true } });
+  const probeDone = (await waitFor(m => m.params?.runID === "probe" && m.params.type === "completed")).params;
+  assert.equal(probeDone.stopReason, "length");
+  assert.equal(requests.length - probeStart, 1);
+  for (const kind of ["openai-chat", "openai-responses", "anthropic-messages"]) {
+    const runID = `resume-${kind}`;
+    const maxRequests = kind === "openai-chat" ? 12 : 3;
+    const start = requests.length;
+    send({ jsonrpc: "2.0", id: runID, method: "run", params: { runID, sessionID: runID,
+      connection: { ...connection, kind }, apiKey: "fixture", prompt: "预算内完成研究，补全结论",
+      tools: ["open_ai_page"], ephemeral: true, continueResearch: true, limits: { maxRequests } } });
+    const handled = new Set();
+    for (let i = 1; i <= maxRequests - 2; i++) {
+      const call = (await waitFor(m => m.params?.runID === runID && m.params.type === "tool_request" &&
+        !handled.has(m.params.toolRequest.requestID))).params.toolRequest;
+      handled.add(call.requestID);
+      send({ jsonrpc: "2.0", id: `${runID}-result-${i}`, method: "toolResult",
+        params: { runID, requestID: call.requestID, text: `原文 [E${i}]` } });
+    }
+    const done = (await waitFor(m => m.params?.runID === runID && (m.params.type === "completed" ||
+      m.params.type === "error" || (m.params.type === "tool_request" && !handled.has(m.params.toolRequest.requestID))))).params;
+    assert.equal(done.type, "completed", kind);
+    assert.equal(done.stopReason, "stop", kind);
+    assert.equal(done.modelRequests, maxRequests);
+    assert.deepEqual(requests.slice(start).map(r => !!r.body.tools?.length), [...Array(maxRequests - 2).fill(true), false, false]);
+    assert.ok(JSON.stringify(requests.at(-1).body).includes("原文 [E1]"));
+    const events = messages.filter(m => m.params?.runID === runID).map(m => m.params);
+    assert.equal(events.filter(e => e.type === "text_delta").map(e => e.text).join(""), "已核对原文 [E1]");
+    assert.equal(events.filter(e => e.type === "usage_progress").at(-1).modelRequests, maxRequests);
+    assert.equal(events.filter(e => e.type === "research_continuation").length, 1);
+  }
   const budgetStart = requests.length;
   const handledBudget = new Set();
   send({ jsonrpc: "2.0", id: "budget-run", method: "run", params: { runID: "budget-run", sessionID: "budget-session", connection, apiKey: "secret-for-test", prompt: "预算内完成研究", tools: ["open_ai_page"], limits: { maxRequests: 3 } } });

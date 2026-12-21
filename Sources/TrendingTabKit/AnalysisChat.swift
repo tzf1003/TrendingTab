@@ -12,6 +12,7 @@ public struct AnalysisChatMessage: Identifiable, Sendable, Equatable {
     public var text: String
     public var evidenceIDs: Set<String>
     public internal(set) var initialPage: AnalysisPageMaterial.Coverage?
+    public fileprivate(set) var isIncomplete = false
 
     public init(id: UUID = UUID(), role: AnalysisChatRole, text: String, evidenceIDs: Set<String> = []) {
         self.id = id
@@ -211,6 +212,7 @@ public final class AnalysisChatModel: ObservableObject {
         state.reducedTools = !tools.isEmpty && !tools.contains(.observeAIPage)
         let task = Task { [weak self] in
             var activeRunID: String?
+            var incompleteEvidence: Set<String>?
             defer { if let activeRunID { onRunFinished?(activeRunID) } }
             do {
                 try Task.checkCancellation()
@@ -236,7 +238,7 @@ public final class AnalysisChatModel: ObservableObject {
                                                            history: Array(history.dropLast()),
                                                            tools: tools,
                                                            mcpServers: activeMCPServers,
-                                                           ephemeral: true)
+                                                           ephemeral: true, continueResearch: !tools.isEmpty)
                     var receivedText = false
                     var outputBytes = 0
                     var recordedTokens = 0
@@ -246,8 +248,11 @@ public final class AnalysisChatModel: ObservableObject {
                     for try await event in stream {
                         try Task.checkCancellation()
                         activeRunID = event.runID
-                        if event.type == "text_delta", let delta = event.text {
-                            receivedText = receivedText || !delta.isEmpty
+                        if event.type == "research_continuation" {
+                            incompleteEvidence = visibleIDs
+                            self?.setActivity("正在根据已有资料补全回答…", itemID: itemID, answerID: answer.id)
+                        } else if event.type == "text_delta", let delta = event.text {
+                            receivedText = receivedText || !delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             outputBytes += delta.utf8.count
                             guard outputBytes <= Self.maximumAnswerBytes else { throw SourceFailure.unavailable("回答过长，请缩小问题范围后重试。") }
                             self?.append(delta, itemID: itemID, answerID: answer.id, evidenceIDs: visibleIDs)
@@ -300,7 +305,13 @@ public final class AnalysisChatModel: ObservableObject {
                             if !receivedUsageProgress {
                                 self?.addUsage(tokens: tokens, estimated: estimated, requests: event.modelRequests ?? 1, itemID: itemID, answerID: answer.id)
                             }
-                            if event.stopReason == "length" { throw SourceFailure.unavailable("模型输出已截断，请重试。") }
+                            if event.stopReason == "length" {
+                                guard !tools.isEmpty else { throw SourceFailure.unavailable("模型输出已截断，请重试。") }
+                                incompleteEvidence = visibleIDs
+                                throw SourceFailure.unavailable(receivedText
+                                    ? "已达模型输出上限。可追问「继续写完」或调高连接的最大输出。"
+                                    : "模型已达输出上限，未生成正文。请调高连接的最大输出后重试。")
+                            }
                         }
                     }
                     guard receivedText else { throw SourceFailure.unavailable("模型未返回文本，请重试。") }
@@ -319,7 +330,7 @@ public final class AnalysisChatModel: ObservableObject {
             } catch {
                 guard !Task.isCancelled else { return }
                 let message = (error as? SourceFailure)?.message ?? (error as? AgentBridgeError)?.errorDescription ?? "AI 对话中断，请重试。"
-                self?.finish(itemID: itemID, answerID: answer.id, error: message)
+                self?.finish(itemID: itemID, answerID: answer.id, error: message, incompleteEvidence: incompleteEvidence)
             }
         }
         runs[itemID] = Run(answerID: answer.id, task: task)
@@ -371,9 +382,18 @@ public final class AnalysisChatModel: ObservableObject {
         }
     }
 
-    private func finish(itemID: String, answerID: UUID, error: String?) {
+    private func finish(itemID: String, answerID: UUID, error: String?, incompleteEvidence: Set<String>? = nil) {
         guard runs[itemID]?.answerID == answerID, var state = sessions[itemID] else { return }
         runs.removeValue(forKey: itemID)
+        if let incompleteEvidence, let index = state.messages.indices.last {
+            state.messages[index].isIncomplete = true
+            // Keep a partial answer's original citation scope. A reasoning-only
+            // response still has sources even when no text delta was emitted.
+            if state.messages[index].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                state.messages[index].text = ""
+                state.messages[index].evidenceIDs = incompleteEvidence
+            }
+        }
         state.isStreaming = false
         state.activity = nil
         state.error = error

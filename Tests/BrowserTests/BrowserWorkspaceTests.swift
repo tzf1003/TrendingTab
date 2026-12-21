@@ -1227,6 +1227,24 @@ final class BrowserWorkspaceTests: XCTestCase {
     }
 
     func testPiChatReceivesPreparedStoryThenCallsBrowserAndAnswersWithEvidence() async throws {
+        try await checkStoryResearch("核对动态报道", expectedRequests: 3)
+    }
+
+    func testPiResearchCompletesEmptyAndPartialAnswersWithExistingEvidence() async throws {
+        try await checkStoryResearch("核对动态报道，空白时达到输出上限", expectedRequests: 4)
+        try await checkStoryResearch("核对动态报道，部分回答时达到输出上限", expectedRequests: 4)
+    }
+
+    func testPiRepeatedLengthStopKeepsSourcesAndStopsAfterOneContinuation() async throws {
+        try await checkStoryResearch("核对动态报道，持续空白且达到输出上限", expectedRequests: 4, partial: "")
+        try await checkStoryResearch("核对动态报道，持续达到输出上限", expectedRequests: 4, partial: "原文与查找")
+    }
+
+    func testPiFailedContinuationPreservesAvailableSources() async throws {
+        try await checkStoryResearch("核对动态报道，空白时达到输出上限，补写连接失败", expectedRequests: 4, partial: "")
+    }
+
+    private func checkStoryResearch(_ question: String, expectedRequests: Int, partial: String? = nil) async throws {
         let (server, base) = try fixture()
         defer { server.terminate() }
         let (chat, connection) = try piChatFixture(base: base)
@@ -1240,7 +1258,7 @@ final class BrowserWorkspaceTests: XCTestCase {
         let inputs = broker.chatInputs(itemID: item, title: "核对", storyURL: story, research: true, retry: false)
         let handler = try XCTUnwrap(inputs.handler)
         var tools = [String]()
-        chat.send("核对动态报道", itemID: item, evidence: "榜单标题", connection: connection, credential: "fixture",
+        chat.send(question, itemID: item, evidence: "榜单标题", connection: connection, credential: "fixture",
                   toolHandler: { request, runID in
                       tools.append(request.name)
                       return try await handler(request, runID)
@@ -1248,15 +1266,28 @@ final class BrowserWorkspaceTests: XCTestCase {
                   evidenceSnapshot: inputs.evidenceIDs)
         try await waitUntil { !chat.session(for: item).isStreaming }
         let result = chat.session(for: item)
-        XCTAssertNil(result.error)
+        XCTAssertEqual(result.messages.last?.isIncomplete, partial != nil)
+        if let partial {
+            XCTAssertNotNil(result.error)
+            XCTAssertTrue(result.canRetry)
+            XCTAssertEqual(result.messages.last?.text, partial)
+        } else {
+            XCTAssertNil(result.error)
+            XCTAssertEqual(result.messages.last?.text, "原文与查找结果一致 [E1]")
+        }
+        XCTAssertEqual(result.messages.count, 2)
         XCTAssertEqual(tools, ["list_ai_pages", "find_ai_page"])
-        XCTAssertEqual(result.messages.last?.text, "原文与查找结果一致 [E1]")
         XCTAssertEqual(result.messages.first?.initialPage, .readable(9))
-        XCTAssertEqual(result.modelRequests, 3)
+        XCTAssertEqual(result.modelRequests, expectedRequests)
         XCTAssertTrue(result.messages.last?.evidenceIDs.contains("E1") == true)
         XCTAssertTrue(broker.researchContext(itemID: item).contains("延迟加载的报道正文"))
         XCTAssertEqual(workspace.selectedID, user.id)
         XCTAssertEqual(workspace.tabs.count, 2)
+        if partial != nil {
+            workspace.closeResearchTabs()
+            XCTAssertEqual(workspace.tabs.map(\.id), [user.id])
+            XCTAssertTrue(broker.researchContext(itemID: item).contains("延迟加载的报道正文"))
+        }
         broker.endSession(itemID: item)
         XCTAssertEqual(workspace.tabs.map(\.id), [user.id])
     }
@@ -1367,6 +1398,31 @@ final class BrowserWorkspaceTests: XCTestCase {
         let next = try await XCTUnwrap(followUp.handler)(read, "follow-up")
         XCTAssertTrue(next.contains("终点"), String(next.prefix(135)))
         followUp.finish("follow-up")
+    }
+
+    func testResearchGroupClosesOnlyBackgroundAndPreviewTabs() async throws {
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent())
+        let user = workspace.newTab()
+        let preview = workspace.newTab(owner: .agent, taskID: "first", select: false)
+        let other = workspace.newTab(owner: .agent, taskID: "second", select: false)
+        let pinned = workspace.newTab(owner: .agent, taskID: "first", select: false)
+        let taken = workspace.newTab(owner: .agent, taskID: "second", select: false)
+        let window = mediaWindow(workspace)
+        defer { workspace.closeAll(); window.close() }
+        try await waitUntil { other.webView.window === window }
+        XCTAssertEqual(workspace.researchTabs.count, 4)
+        XCTAssertEqual(workspace.selectedID, user.id)
+        workspace.selectTab(preview)
+        XCTAssertFalse(preview.userTookControl)
+        pinned.pinned = true
+        workspace.takeControl(taken)
+        XCTAssertEqual(workspace.researchTabs.map(\.id), [preview.id, other.id])
+        workspace.closeResearchTabs()
+        XCTAssertEqual(workspace.tabs.map(\.id), [user.id, pinned.id, taken.id])
+        XCTAssertEqual(workspace.selectedID, user.id)
+        XCTAssertNil(preview.webView.navigationDelegate)
+        XCTAssertNil(other.webView.superview)
+        XCTAssertTrue(workspace.researchTabs.isEmpty)
     }
 
     func testFinishedResearchReleasesOldWebViewsAndKeepsUserOwnedPages() async throws {

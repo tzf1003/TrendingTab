@@ -160,11 +160,17 @@ final class BrowserWorkspace: NSObject, ObservableObject, WKNavigationDelegate, 
         @Published var loading = false
         @Published var onlySecureContent = false
         @Published var error: String?
-        @Published var pinned = false
+        @Published var pinned = false {
+            didSet { if oldValue != pinned { groupingChanged?() } }
+        }
         @Published var readerContent: ReaderContent?
         @Published var showingReader = false
         @Published var extractingReader = false
-        @Published var userTookControl = false
+        @Published var userTookControl = false {
+            didSet { if oldValue != userTookControl { groupingChanged?() } }
+        }
+        fileprivate var groupingChanged: (() -> Void)?
+        var inResearchGroup: Bool { owner == .agent && !pinned && !userTookControl }
         @Published fileprivate(set) var isMuted = true
         @Published fileprivate(set) var hasAudioPlayback = false
         @Published fileprivate(set) var pageStyle: BrowserPageStyle = .desktop
@@ -357,6 +363,9 @@ final class BrowserWorkspace: NSObject, ObservableObject, WKNavigationDelegate, 
         let webView = WorkspaceWebView(frame: initialFrame, configuration: configuration)
         webView.underPageBackgroundColor = .windowBackgroundColor
         let tab = Tab(owner: owner, agentTaskID: taskID, webView: webView)
+        if owner == .agent {
+            tab.groupingChanged = { [weak self] in self?.objectWillChange.send() }
+        }
         preparePageStyle(in: tab)
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -428,15 +437,20 @@ final class BrowserWorkspace: NSObject, ObservableObject, WKNavigationDelegate, 
         tabs.removeAll { $0.id == tab.id }
         authorityChanges.send()
         if currentStoryTabID == tab.id { currentStoryTabID = nil }
-        if selectedID == tab.id { selectedID = tabs.last(where: { $0.owner == .user })?.id }
+        if selectedID == tab.id {
+            selectedID = tabs.last(where: { $0.owner == .user })?.id ?? tabs.last(where: { !$0.inResearchGroup })?.id
+        }
     }
 
     func closeAll() {
         for tab in tabs { close(tab) }
     }
 
-    var canOpenResearchPage: Bool {
-        tabs.lazy.filter { $0.owner == .agent && !$0.userTookControl && !$0.pinned }.count < 16
+    var researchTabs: [Tab] { tabs.filter(\.inResearchGroup) }
+    var canOpenResearchPage: Bool { researchTabs.count < 16 }
+
+    func closeResearchTabs() {
+        for tab in researchTabs where tab.inResearchGroup { close(tab) }
     }
 
     /// Extracts visible article text without changing the live page or its session.
@@ -740,23 +754,21 @@ struct BrowserWorkspaceView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollView(.horizontal) {
-                HStack(spacing: 4) {
-                    ForEach([BrowserWorkspace.Owner.user, .agent], id: \.self) { owner in
-                        let tabs = workspace.tabs.filter { $0.owner == owner }
-                        if !tabs.isEmpty {
-                            Text(owner == .user ? "用户" : "AI")
-                                .font(.caption).foregroundStyle(.secondary)
-                            ForEach(tabs) { tab in
-                                BrowserTabButton(tab: tab, selected: tab.id == workspace.selectedID,
-                                                 select: { workspace.selectTab(tab) }, close: { workspace.close(tab) })
-                            }
+            HStack(spacing: 8) {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 4) {
+                        ForEach(workspace.tabs.filter { !$0.inResearchGroup }) { tab in
+                            BrowserTabButton(tab: tab, selected: tab.id == workspace.selectedID,
+                                             select: { workspace.selectTab(tab) }, close: { workspace.close(tab) })
                         }
                     }
-                    Button { workspace.newTab() } label: { Image(systemName: "plus") }
-                        .buttonStyle(.borderless).help("新建用户标签")
-                }.padding(8)
-            }.scrollIndicators(.hidden)
+                }.scrollIndicators(.hidden)
+                if !workspace.researchTabs.isEmpty {
+                    ResearchTabGroup(workspace: workspace)
+                }
+                Button { workspace.newTab() } label: { Image(systemName: "plus").frame(width: 24, height: 26) }
+                    .buttonStyle(.borderless).help("新建用户标签")
+            }.padding(8)
             Divider()
             if let tab = workspace.selected {
                 BrowserTabContent(workspace: workspace, tab: tab)
@@ -770,6 +782,53 @@ struct BrowserWorkspaceView: View {
         }
     }
 
+}
+
+private struct ResearchTabGroup: View {
+    @ObservedObject var workspace: BrowserWorkspace
+    @State private var showingTabs = false
+
+    var body: some View {
+        let tabs = workspace.researchTabs
+        let selected = workspace.selected?.inResearchGroup == true
+        HStack(spacing: 3) {
+            Button { showingTabs.toggle() } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles").foregroundStyle(AppTheme.accent)
+                    Text("AI 研究").fontWeight(.medium)
+                    Text("\(tabs.count)").monospacedDigit().foregroundStyle(.secondary)
+                    Image(systemName: showingTabs ? "chevron.up" : "chevron.down").font(.caption2)
+                }
+                .padding(.leading, 8).frame(height: 28).contentShape(Rectangle())
+            }
+            .accessibilityLabel("AI 研究，\(tabs.count) 个标签")
+            .help("查看研究标签")
+            .popover(isPresented: $showingTabs, arrowEdge: .bottom) {
+                ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(tabs) { tab in
+                            BrowserTabButton(tab: tab, selected: tab.id == workspace.selectedID, inGroup: true,
+                                             select: { workspace.selectTab(tab); showingTabs = false },
+                                             close: { workspace.close(tab) })
+                        }
+                    }
+                }
+                .frame(width: 320, height: CGFloat(min(tabs.count, 7)) * 44)
+                .padding(8)
+            }
+            Button {
+                showingTabs = false
+                workspace.closeResearchTabs()
+            } label: {
+                Image(systemName: "xmark").font(.caption).frame(width: 24, height: 28).contentShape(Rectangle())
+            }
+            .accessibilityLabel("关闭组内 \(tabs.count) 个研究标签")
+            .help("关闭组内所有研究标签，保留固定和已接管的页面")
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .background(selected ? AppTheme.accentSoft : Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+    }
 }
 
 private struct BrowserTabContent: View {
@@ -910,18 +969,30 @@ private struct BrowserTabContent: View {
 private struct BrowserTabButton: View {
     @ObservedObject var tab: BrowserWorkspace.Tab
     let selected: Bool
+    var inGroup = false
     let select: () -> Void
     let close: () -> Void
     var body: some View {
         HStack(spacing: 4) {
             Button(action: select) {
-                Label(tab.title, systemImage: tab.owner == .user ? "person" : "sparkles")
-                    .lineLimit(1).frame(maxWidth: 130)
-            }.buttonStyle(.plain)
+                if inGroup {
+                    HStack(spacing: 6) {
+                        Image(systemName: selected ? "checkmark" : "globe").foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(tab.title)
+                            Text(URL(string: tab.address)?.host ?? tab.address).font(.caption).foregroundStyle(.secondary)
+                        }.lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading).contentShape(Rectangle())
+                } else {
+                    Label(tab.title, systemImage: tab.owner == .user ? "person" : "sparkles")
+                        .lineLimit(1).frame(maxWidth: 130)
+                }
+            }.buttonStyle(.plain).help(tab.title)
             Button { tab.pinned.toggle() } label: {
                 Image(systemName: tab.pinned ? "pin.fill" : "pin").font(.caption2)
             }.buttonStyle(.plain).help(tab.pinned ? "取消固定" : "固定标签")
-            Button(action: close) { Image(systemName: "xmark").font(.caption2) }.buttonStyle(.plain)
+            Button(action: close) { Image(systemName: "xmark").font(.caption2) }.buttonStyle(.plain).help("关闭标签")
         }.padding(6).background(selected ? AppTheme.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 7))
     }
 }

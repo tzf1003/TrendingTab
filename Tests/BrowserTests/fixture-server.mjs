@@ -282,9 +282,15 @@ const server = createServer(async (request, response) => {
         delta = {role: "assistant", tool_calls: [{index: 0, id: "check-" + history.length, type: "function",
           function: {name, arguments: JSON.stringify(args)}}]};
         finish = "tool_calls";
+      } else if (user.includes("补写连接失败") && !payload.tools?.length) {
+        response.writeHead(503).end();
+        return;
+      } else if (user.includes("达到输出上限") && (payload.tools?.length || user.includes("持续"))) {
+        delta = {role: "assistant", content: user.includes("空白") ? "" : "原文与查找"};
+        finish = "length";
       } else {
         delta = {role: "assistant", content: preloaded && String(history.at(-1)?.content).includes(body) ?
-          "原文与查找结果一致 [E1]" : "缺少材料"};
+          (data.includes("原文与查找") ? "结果一致 [E1]" : "原文与查找结果一致 [E1]") : "缺少材料"};
         finish = "stop";
       }
       response.writeHead(200, {"content-type": "text/event-stream"});

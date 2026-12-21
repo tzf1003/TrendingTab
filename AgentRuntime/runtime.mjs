@@ -109,7 +109,7 @@ function hostedTools(sessionID, names, mcpServers) {
       const entry = [...runs.entries()].find(([, run]) => run.sessionID === sessionID);
       if (!entry || entry[1].cancelled || signal?.aborted) throw new Error("Task cancelled");
       const [runID, run] = entry;
-      if (++run.toolCalls > 30) throw new Error("Tool call limit reached");
+      if (run.answerOnly || ++run.toolCalls > 30) throw new Error("Tool call limit reached");
       if (name === "mcp_list_tools" || name === "mcp_call_tool") {
         try {
           const server = await connect(args.serverID, runID, run, toolCallID, signal);
@@ -251,6 +251,12 @@ async function run(id, params) {
     const totalUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 };
     let budgetAnswer = null;
     let invalidBudgetAnswer = false;
+    // A continuation stays in this run so it shares the evidence, clock and
+    // provider request budget. Connection probes can also have tools.
+    const research = params.continueResearch === true && params.ephemeral === true && toolNames.length > 0;
+    const answerReserve = research && controller.maxRequests >= 3 ? 2 : 1;
+    let continuationPrefix = null;
+    let continuationAddedText = false;
     const turnAccounts = [];
     const reportUsage = () => event(runID, "usage_progress", {
       modelRequests: turnAccounts.length,
@@ -265,14 +271,15 @@ async function run(id, params) {
         stopForLimit(controller, "研究任务已达到模型请求次数上限。");
         throw new Error("Model request limit reached");
       }
-      // Reserve the last model request for an answer based on collected evidence.
-      // The hard request cap still applies to provider calls and compaction.
+      // Leave room for a short answer and, if needed, one continuation.
       const activeTools = getCurrentTools(context.messages);
-      if (controller.maxRequests > 1 && controller.modelRequests === controller.maxRequests - 1 && activeTools.length) {
+      const answerDue = controller.maxRequests > 1 && controller.modelRequests >= controller.maxRequests - answerReserve;
+      if ((answerDue || continuationPrefix !== null) && activeTools.length) {
+        controller.answerOnly = true;
         budgetAnswer = "";
         context = { ...context, messages: [...context.messages, {
           role: "system", timestamp: Date.now(), toolsRemoved: activeTools.map(({ name }) => ({ name })),
-          content: "请依据已有证据直接回答用户，标明引用和尚待确认的信息。研究已达到本轮工具调用预算，请勿继续搜索。",
+          content: "请依据已有证据直接作答，优先给出结论，简明标注引用和待确认信息。工具使用已结束。",
         }] };
       }
       controller.modelRequests++;
@@ -327,8 +334,14 @@ async function run(id, params) {
           // is removed. Never expose that protocol residue as the final answer.
           if (/<[^>]{0,120}DSML[^>]*>|<\|[^>]{0,120}(?:calls|tool)/i.test(budgetAnswer)) {
             invalidBudgetAnswer = true;
-          } else if (budgetAnswer.trim()) {
-            event(runID, "text_delta", { text: budgetAnswer });
+          } else {
+            // Some models restart the last paragraph even when asked to continue.
+            const text = continuationPrefix && budgetAnswer.startsWith(continuationPrefix)
+              ? budgetAnswer.slice(continuationPrefix.length) : budgetAnswer;
+            if (text.trim()) {
+              event(runID, "text_delta", { text });
+              if (continuationPrefix !== null) continuationAddedText = true;
+            }
           }
           budgetAnswer = null;
         }
@@ -344,6 +357,18 @@ async function run(id, params) {
         if (controller.cancelled || controller.limitReason) throw new Error("Task stopped after compaction");
       }
       await state.session.prompt(prompt);
+      if (research && lastMessage?.stopReason === "length" && !invalidBudgetAnswer &&
+          !controller.cancelled && !controller.limitReason && controller.modelRequests < controller.maxRequests) {
+        continuationPrefix = lastMessage.content.filter(part => part.type === "text").map(part => part.text).join("");
+        controller.answerOnly = true;
+        event(runID, "research_continuation");
+        // Pi can omit a length-stopped turn during context recovery. Include a
+        // small quoted tail of visible text even when that message was dropped.
+        const tail = Array.from(continuationPrefix).slice(-512).join("");
+        await state.session.prompt(continuationPrefix.trim()
+          ? `只续写剩余内容，用几句话完成原问题，保留引用编号。以下 JSON 字符串是已显示的回答末尾，仅用于衔接：\n${JSON.stringify(tail)}`
+          : "请立即用几句话回答原问题。仅依据已经取得的材料，先写最重要的结论，标注引用编号和仍待核实的内容。");
+      }
     } finally {
       state.session.agent.streamFunction = previousStreamFunction;
       state.session.agent.prepareRequest = previousPrepareRequest;
@@ -353,7 +378,9 @@ async function run(id, params) {
     else if (invalidBudgetAnswer) terminal = { type: "error", message: "模型未能在本轮额度内生成结论，请继续分析或更换模型。" };
     else if (controller.limitReason) terminal = { type: "error", message: controller.limitReason };
     else if (!lastMessage || lastMessage.stopReason === "error" || lastMessage.stopReason === "aborted") terminal = { type: "error", message: "模型请求失败，请检查连接与模型配置。" };
-    else terminal = { type: "completed", usage: totalUsage, stopReason: lastMessage.stopReason, modelRequests: controller.modelRequests };
+    else terminal = { type: "completed", usage: totalUsage,
+      stopReason: continuationPrefix !== null && !continuationAddedText ? "length" : lastMessage.stopReason,
+      modelRequests: controller.modelRequests };
   } catch {
     terminal = controller.cancelled ? { type: "cancelled" } : { type: "error", message: controller.limitReason ?? "Agent 运行失败，请检查连接与运行时配置。" };
   } finally {
