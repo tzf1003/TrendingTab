@@ -7,7 +7,7 @@ export const toolCatalog = {
     parameters: Type.Object({ tabID: Type.Optional(Type.String({ maxLength: 128 })) }, { additionalProperties: false }),
   },
   open_current_story: {
-    label: "打开当前原文", description: "在 AI 标签打开当前事件的原始链接，返回页面标识。链接由应用保管。",
+    label: "打开当前原文", description: "在本对话的 AI 标签中打开或复用当前报道，返回页面标识和可读取的正文。需要续读时按下一段位置调用 read_ai_page。",
     parameters: Type.Object({}, { additionalProperties: false }),
   },
   open_ai_page: {
@@ -35,7 +35,7 @@ export const toolCatalog = {
     parameters: Type.Object({ tabID: Type.String({ maxLength: 128 }), direction: Type.Union([Type.Literal("up"), Type.Literal("down")]) }, { additionalProperties: false }),
   },
   expand_ai_section: {
-    label: "展开页面内容", description: "展开当前任务页面快照中的原生可展开区域；页面改变后需要重新观察。",
+    label: "展开页面内容", description: "申请展开当前页面快照中的原生折叠区域，待用户确认后执行。展开后重新读取或观察页面。",
     parameters: Type.Object({ reference: Type.String({ maxLength: 128 }) }, { additionalProperties: false }),
   },
   open_ai_page_link: {

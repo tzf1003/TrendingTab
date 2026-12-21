@@ -13,7 +13,7 @@ public enum PublicArticleError: LocalizedError {
     case invalidURL, status(Int), unsupported, tooLarge, unreadable, network
     public var errorDescription: String? {
         switch self {
-        case .invalidURL: "请输入公开网页的 HTTP 或 HTTPS 地址。"
+        case .invalidURL: "匿名读取需要可解析到公网 IPv4 的网页地址。请核对网址和网络设置，或在 AI 浏览器标签中打开原文。"
         case .status(let code): "网页返回 HTTP \(code)，可以尝试在浏览器中打开。"
         case .unsupported: "该内容不是受支持的文字网页。"
         case .tooLarge: "网页内容超过读取上限。"

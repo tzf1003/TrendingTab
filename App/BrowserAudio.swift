@@ -39,6 +39,14 @@ final class BrowserAudioController: NSObject, WKScriptMessageHandler {
 
     deinit { expiryTask?.cancel() }
 
+    func close() {
+        expiryTask?.cancel()
+        onPlaybackChange = nil
+        frames.removeAll()
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: channel, contentWorld: .page)
+        webView = nil
+    }
+
     func setMuted(_ value: Bool) {
         muted = value
         installScript()

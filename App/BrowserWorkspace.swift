@@ -152,6 +152,7 @@ final class BrowserWorkspace: NSObject, ObservableObject, WKNavigationDelegate, 
         let id = UUID()
         let owner: Owner
         let agentTaskID: String?
+        var lastResearchUse = ContinuousClock.now
         let webView: WKWebView
         let audio: BrowserAudioController
         @Published var title = "新标签"
@@ -176,6 +177,7 @@ final class BrowserWorkspace: NSObject, ObservableObject, WKNavigationDelegate, 
         var navigationErrorDomain: String?
         var observations: [NSKeyValueObservation] = []
         var navigationRevision = 0
+        var committedRevision = 0
         var userInteractionRevision = 0
         var finishedRevision = 0
         var activeNavigation: WKNavigation?
@@ -406,6 +408,7 @@ final class BrowserWorkspace: NSObject, ObservableObject, WKNavigationDelegate, 
     }
 
     func close(_ tab: Tab) {
+        guard tabs.contains(where: { $0 === tab }) else { return }
         pendingInitialLoads.removeValue(forKey: tab.id)
         (tab.webView as? WorkspaceWebView)?.permitsKeyboardFocus = false
         if let window = tab.webView.window, let responder = window.firstResponder as? NSView,
@@ -413,14 +416,27 @@ final class BrowserWorkspace: NSObject, ObservableObject, WKNavigationDelegate, 
         tab.approvedNavigation = nil
         researchLoads.remove(tab.id)
         tab.researchNavigationPending = false
+        tab.observations.removeAll()
+        tab.webView.navigationDelegate = nil
+        tab.webView.uiDelegate = nil
         tab.webView.stopLoading()
-        tab.audio.setMuted(true)
         tab.webView.pauseAllMediaPlayback(completionHandler: nil)
-        tab.audio.navigationStarted()
+        tab.audio.close()
+        tab.webView.removeFromSuperview()
+        tab.readerContent = nil
+        tab.activeNavigation = nil
         tabs.removeAll { $0.id == tab.id }
         authorityChanges.send()
         if currentStoryTabID == tab.id { currentStoryTabID = nil }
         if selectedID == tab.id { selectedID = tabs.last(where: { $0.owner == .user })?.id }
+    }
+
+    func closeAll() {
+        for tab in tabs { close(tab) }
+    }
+
+    var canOpenResearchPage: Bool {
+        tabs.lazy.filter { $0.owner == .agent && !$0.userTookControl && !$0.pinned }.count < 16
     }
 
     /// Extracts visible article text without changing the live page or its session.
@@ -464,6 +480,16 @@ final class BrowserWorkspace: NSObject, ObservableObject, WKNavigationDelegate, 
         tab.webView.stopLoading()
     }
 
+    /// A slow image or frame can hold the load event open after the main
+    /// document has become readable. Only settle a committed AI navigation.
+    func settleReadableDocument(_ tab: Tab, revision: Int) {
+        guard tabs.contains(where: { $0 === tab }), tab.owner == .agent, !tab.userTookControl,
+              !tab.needsUserAction, !tab.researchNavigationPending, tab.error == nil, tab.httpStatus == 200,
+              tab.navigationRevision == revision, tab.committedRevision == revision, tab.webView.isLoading else { return }
+        stopResearchLoading(tab)
+        tab.finishedRevision = revision
+    }
+
     private func allowResearchLoad(in tab: Tab, mainFrame: Bool) -> Bool {
         guard mainFrame else { return true }
         guard researchLoads.contains(tab.id) || researchLoads.count < 2 else {
@@ -499,6 +525,11 @@ final class BrowserWorkspace: NSObject, ObservableObject, WKNavigationDelegate, 
         tab.showingReader = false
         tab.activeNavigation = navigation
         tab.error = nil
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard let tab = tabs.first(where: { $0.webView === webView }), tab.activeNavigation === navigation else { return }
+        tab.committedRevision = tab.navigationRevision
     }
 
     func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
@@ -689,17 +720,16 @@ final class BrowserWorkspace: NSObject, ObservableObject, WKNavigationDelegate, 
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if let scheme = navigationAction.request.url?.scheme,
            !WKWebView.handlesURLScheme(scheme.lowercased()) { return nil }
-        let parent = tabs.first { $0.webView === webView }
-        let owner: Owner = parent?.userTookControl == true ? .user : (parent?.owner ?? .user)
+        guard let parent = tabs.first(where: { $0.webView === webView }) else { return nil }
+        let owner: Owner = parent.userTookControl ? .user : parent.owner
+        if owner == .agent && !canOpenResearchPage { return nil }
         if owner == .agent,
            let url = navigationAction.request.url, !allowsResearchNavigation(to: url) { return nil }
-        let child = addTab(owner: owner, taskID: owner == .agent ? parent?.agentTaskID : nil,
+        let child = addTab(owner: owner, taskID: owner == .agent ? parent.agentTaskID : nil,
                            configuration: configuration, url: nil, select: false)
-        if let parent {
-            child.preferredPageStyle = parent.preferredPageStyle
-            child.pageStyle = parent.pageStyle
-            child.webView.customUserAgent = parent.webView.customUserAgent
-        }
+        child.preferredPageStyle = parent.preferredPageStyle
+        child.pageStyle = parent.pageStyle
+        child.webView.customUserAgent = parent.webView.customUserAgent
         if owner == .user { selectTab(child) }
         return child.webView
     }

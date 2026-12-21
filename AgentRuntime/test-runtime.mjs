@@ -8,6 +8,7 @@ import { readFile } from "node:fs/promises";
 const requests = [];
 const server = createServer(async (request, response) => {
   let body = "";
+  request.setEncoding("utf8");
   for await (const chunk of request) body += chunk;
   requests.push({ url: request.url, authorization: request.headers.authorization, apiKey: request.headers["x-api-key"], custom: request.headers["x-fixture"], body: JSON.parse(body) });
   if (body.includes("预算重试回归")) {
@@ -460,6 +461,14 @@ try {
   assert.ok(!messages.some(m => m.params?.runID === "fill-wait" && m.params.type === "error"));
   send({ jsonrpc: "2.0", id: "fill-result", method: "toolResult", params: { runID: "fill-wait", requestID: fillRequest.requestID, text: "页面标识 fixture" } });
   assert.equal((await waitFor(m => m.params?.runID === "fill-wait" && ["completed", "error"].includes(m.params.type))).params.type, "completed");
+  send({ jsonrpc: "2.0", id: "expand-wait", method: "run", params: { runID: "expand-wait", sessionID: "expand-wait", connection,
+    apiKey: "fixture", prompt: "展开区域", tools: ["expand_ai_section"], limits: { maxActiveMs: authorizationBudgetMs } } });
+  const expandRequest = (await waitFor(m => m.params?.runID === "expand-wait" && m.params.type === "tool_request")).params.toolRequest;
+  assert.equal(expandRequest.arguments.reference, "test-ref");
+  await delay(authorizationWaitMs);
+  assert.ok(!messages.some(m => m.params?.runID === "expand-wait" && m.params.type === "error"));
+  send({ jsonrpc: "2.0", id: "expand-result", method: "toolResult", params: { runID: "expand-wait", requestID: expandRequest.requestID, text: "页面标识 fixture" } });
+  assert.equal((await waitFor(m => m.params?.runID === "expand-wait" && ["completed", "error"].includes(m.params.type))).params.type, "completed");
   send({ jsonrpc: "2.0", id: 25, method: "run", params: { runID: "login-wait", sessionID: "login-wait", connection,
     apiKey: "secret-for-test", prompt: "等待验证", tools: ["wait_for_login"], limits: { maxActiveMs: authorizationBudgetMs } } });
   const login = (await waitFor((m) => m.params?.runID === "login-wait" && m.params.type === "tool_request")).params.toolRequest;

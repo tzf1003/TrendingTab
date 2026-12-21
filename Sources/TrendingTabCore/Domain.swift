@@ -306,6 +306,9 @@ public struct EventCluster: Codable, Equatable, Hashable, Sendable, Identifiable
     public var brief: EventBrief?
     /// Sources actually cited by the model, distinct from all reports in the cluster.
     public var assessmentSourceIDs: [String]?
+    public var assessmentIndependentSourceCount: Int?
+    public var assessmentDefinitionID: String?
+    public var matchesDefinition: Bool?
     public var evidenceLevel: String
     public var groupingReason: String?
     public var status: String
@@ -515,6 +518,7 @@ public struct AIAssignment: Codable, Equatable, Sendable {
 }
 
 public struct ModelAssessment: Codable, Equatable, Sendable {
+    public var matchesDefinition: Bool?
     public var importance: Int
     public var confidence: Double
     public var category: String

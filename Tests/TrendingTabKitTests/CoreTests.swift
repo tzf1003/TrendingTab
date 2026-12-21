@@ -85,6 +85,22 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(ledger.citations(in: "[\(first.id)]", itemID: "a").unknown, [first.id])
     }
 
+    func testRepeatedResearchBoundsStoredEvidenceAndNeverReassignsExpiredIDs() {
+        var ledger = ResearchEvidenceLedger()
+        let url = URL(string: "https://example.com/report")!
+        let first = ledger.register(itemID: "a", runID: "one", title: "标题", url: url, level: .pageText, content: "正文")
+        let duplicate = ledger.register(itemID: "a", runID: "one", title: "标题", url: url, level: .pageText, content: "正文")
+        XCTAssertEqual(first.id, duplicate.id)
+        let other = ledger.register(itemID: "b", runID: "two", title: "另一页", url: url, level: .pageText, content: "正文")
+        for index in 0..<300 {
+            ledger.register(itemID: "a", runID: "r\(index)", title: "标题", url: url, level: .pageText, content: "事实\(index)")
+        }
+        XCTAssertLessThanOrEqual(ledger.records.count, 129)
+        XCTAssertTrue(ledger.citations(in: "[\(first.id)]", itemID: "a").valid.isEmpty)
+        XCTAssertEqual(ledger.citations(in: "[\(other.id)]", itemID: "b").valid.first?.id, other.id)
+        XCTAssertTrue(ledger.followUpContext(itemID: "a").contains("事实299"))
+    }
+
     func testFollowUpResearchContextIsScopedBoundedAndClearedWithSession() {
         var ledger = ResearchEvidenceLedger()
         let url = URL(string: "https://example.com/article?session=private#section")!
@@ -96,6 +112,7 @@ final class CoreTests: XCTestCase {
         }
         let context = ledger.followUpContext(itemID: "current")
         XCTAssertTrue(context.contains("事实29"))
+        XCTAssertTrue(context.prefix(300).contains("事实29"), "Small contexts must retain the latest observation")
         XCTAssertTrue(context.contains("https://example.com/article"))
         XCTAssertFalse(context.contains("session=private"))
         XCTAssertFalse(context.contains("#section"))
@@ -195,6 +212,15 @@ final class CoreTests: XCTestCase {
         event.assessmentSourceIDs = ["zhihu", "weibo"]
         XCTAssertEqual(TabAggregator.rows(tab: normal, items: [item], events: [event], sources: [], now: now).rows.count, 1)
         XCTAssertEqual(AlertPolicy.candidates(events: [event], tabs: [normal], now: now).count, 1)
+        event.assessmentVersion = 2
+        XCTAssertTrue(MajorEventEligibility.passes(event, filter: normal.filter))
+        event.assessmentVersion = 3
+        XCTAssertTrue(TabAggregator.rows(tab: normal, items: [item], events: [event], sources: [], now: now).rows.isEmpty)
+        XCTAssertTrue(AlertPolicy.candidates(events: [event], tabs: [normal], now: now).isEmpty)
+        event.matchesDefinition = true
+        XCTAssertTrue(MajorEventEligibility.passes(event, filter: normal.filter))
+        event.matchesDefinition = false
+        XCTAssertFalse(MajorEventEligibility.passes(event, filter: authoritative.filter))
         var json = try XCTUnwrap(JSONSerialization.jsonObject(with: TrendingJSON.data(event)) as? [String: Any])
         json.removeValue(forKey: "assessmentSourceIDs")
         let legacy = try TrendingJSON.value(EventCluster.self, from: JSONSerialization.data(withJSONObject: json))
@@ -333,6 +359,12 @@ final class CoreTests: XCTestCase {
         XCTAssertThrowsError(try assessment("[]"))
         XCTAssertThrowsError(try assessment("[\"a\"]", importance: "1e30"))
         XCTAssertThrowsError(try assessment("[\"a\"]", confidence: "2"))
+        for invalid in ["true", "false", "\"-0.95\"", "\"0.99分\""] {
+            XCTAssertThrowsError(try assessment("[\"a\",\"c\"]", confidence: invalid), invalid)
+        }
+        for invalid in ["true", "\"-95\"", "\"95分\""] {
+            XCTAssertThrowsError(try assessment("[\"a\",\"c\"]", importance: invalid), invalid)
+        }
     }
 
     func testAutomaticSummaryRequiresKnownEvidence() throws {

@@ -12,6 +12,7 @@ final class AppWindowRouter: NSObject, NSWindowDelegate {
 
     private weak var model: TrendingAppModel?
     private var eventWindowController: NSWindowController?
+    private var eventBrowser: BrowserToolBroker?
     private var pendingURL: URL?
 
     private override init() { super.init() }
@@ -50,7 +51,11 @@ final class AppWindowRouter: NSObject, NSWindowDelegate {
         guard let model else { return }
 
         if eventWindowController == nil {
-            let content = NSHostingController(rootView: EventCenterView(model: model))
+            let broker = BrowserToolBroker(workspace: BrowserWorkspace(waitsForInitialViewport: true),
+                                           currentSnapshot: { [weak model] in model?.snapshot })
+            eventBrowser = broker
+            model.analysisChat.onSessionEvicted = { [weak broker] id in broker?.endSession(itemID: id) }
+            let content = NSHostingController(rootView: EventCenterView(model: model, browserTools: broker))
             let window = BrowserWindow(contentViewController: content)
             window.title = "TrendingTab"
             window.titleVisibility = .hidden
@@ -72,6 +77,9 @@ final class AppWindowRouter: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === eventWindowController?.window else { return }
         model?.analysisChat.clearAll()
+        model?.analysisChat.onSessionEvicted = nil
+        eventBrowser?.shutdown()
+        eventBrowser = nil
         eventWindowController = nil
     }
 }

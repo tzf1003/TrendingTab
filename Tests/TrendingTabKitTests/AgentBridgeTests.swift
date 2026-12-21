@@ -6,6 +6,55 @@ import TrendingTabKit
 
 final class AgentBridgeTests: XCTestCase {
     @MainActor
+    func testPiCancellationDuringToolThenLargeToolResultAndSmallWindowCanAllFinish() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let node = environment["TRENDINGTAB_TEST_NODE"], let runtime = environment["TRENDINGTAB_TEST_RUNTIME"] else {
+            throw XCTSkip("Pi integration needs the runtime paths.")
+        }
+        let server = Process()
+        let output = Pipe()
+        server.executableURL = URL(fileURLWithPath: node)
+        server.arguments = [try XCTUnwrap(Bundle.module.url(forResource: "agent-model", withExtension: "mjs")).path]
+        server.standardOutput = output
+        server.standardError = FileHandle.nullDevice
+        try server.run()
+        defer { if server.isRunning { server.terminate() } }
+        let port = try XCTUnwrap(String(data: output.fileHandleForReading.availableData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines))
+        var connection = AIConnection(name: "Fixture", kind: .openAIChat,
+            baseURL: try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/v1")), model: "mock", credentialAccount: "fixture")
+        let bridge = AgentBridge(executableURL: URL(fileURLWithPath: node), scriptURL: URL(fileURLWithPath: runtime))
+        let chat = AnalysisChatModel(agentBridge: bridge)
+        defer { chat.clearAll() }
+        var waiting = false
+        var ended = Set<String>()
+        chat.send("调用工具等待确认", itemID: "cancel", evidence: "标题", connection: connection, credential: "fixture-token",
+                  toolHandler: { _, _ in
+                      waiting = true
+                      try await Task.sleep(for: .seconds(60))
+                      return "unreachable"
+                  }, onRunFinished: { ended.insert($0) })
+        for _ in 0..<400 where !waiting { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(waiting)
+        chat.cancel(itemID: "cancel")
+        for item in ["after-cancellation", "oversize", "small"] {
+            if item == "small" {
+                connection.contextWindow = 4_096
+                connection.maxOutputTokens = 512
+            }
+            chat.send("调用工具 \(item)", itemID: item, evidence: "标题", connection: connection, credential: "fixture-token",
+                      toolHandler: { _, _ in "来自原生端 " + (item == "oversize" ? String(repeating: "🗞️", count: 110_000) : "材料") },
+                      onRunFinished: { ended.insert($0) })
+            for _ in 0..<350 where chat.session(for: item).isStreaming { try await Task.sleep(for: .milliseconds(20)) }
+            let session = chat.session(for: item)
+            XCTAssertFalse(session.isStreaming, item)
+            XCTAssertNil(session.error, item)
+            XCTAssertEqual(session.messages.last?.text, "工具完成", item)
+            if session.isStreaming { chat.cancel(itemID: item) }
+        }
+        XCTAssertEqual(ended.count, 4)
+    }
+
+    @MainActor
     func testPiAnswerBindsEvidenceCollectedDuringToolExecution() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let node = environment["TRENDINGTAB_TEST_NODE"], let runtime = environment["TRENDINGTAB_TEST_RUNTIME"] else {

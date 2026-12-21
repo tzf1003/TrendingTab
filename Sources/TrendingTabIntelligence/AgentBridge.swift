@@ -148,6 +148,7 @@ public actor AgentBridge {
     private var cancellationWatchdogs: [String: Task<Void, Never>] = [:]
     private var lastSequences: [String: Int] = [:]
     private var requestRuns: [String: String] = [:]
+    private var toolReplies: [String: String] = [:]
     private var discoveryRequests: [String: CheckedContinuation<AgentMCPDiscovery, Error>] = [:]
     private let maximumFrame = 4 * 1024 * 1024
 
@@ -203,7 +204,7 @@ public actor AgentBridge {
         }
         let runID = UUID().uuidString
         let requestID = UUID().uuidString
-        let (stream, continuation) = AsyncThrowingStream<AgentStreamEvent, Error>.makeStream()
+        let (stream, continuation) = AsyncThrowingStream<AgentStreamEvent, Error>.makeStream(bufferingPolicy: .bufferingOldest(512))
         streams[runID] = continuation
         permits[runID] = permit
         lastSequences[runID] = 0
@@ -222,11 +223,23 @@ public actor AgentBridge {
         return stream
     }
 
+    public nonisolated static func toolResult(_ text: String, byteLimit: Int) -> String {
+        // The runtime accepts at most 100,000 UTF-16 code units. A byte bound
+        // also leaves room for the next model turn on small connections.
+        let limit = min(100_000, max(512, byteLimit))
+        let notice = "\n工具结果已截断，请缩小范围或分段读取。"
+        return text.utf8.count > limit ? text.boundedUTF8(limit - notice.utf8.count) + notice : text
+    }
+
     /// Answers a pending request only while its owning run is still active.
     public func respondToTool(runID: String, requestID: String, text: String) throws {
-        guard streams[runID] != nil else { throw CancellationError() }
-        try send(Request(id: UUID().uuidString, method: "toolResult",
-                         params: ToolResultParams(runID: runID, requestID: requestID, text: text)))
+        try Task.checkCancellation()
+        guard streams[runID] != nil, cancellationWatchdogs[runID] == nil else { throw CancellationError() }
+        let result = Self.toolResult(text, byteLimit: 100_000)
+        let id = UUID().uuidString
+        try send(Request(id: id, method: "toolResult",
+                         params: ToolResultParams(runID: runID, requestID: requestID, text: result)))
+        toolReplies[id] = runID
     }
 
     public func closeSession(_ sessionID: String) throws {
@@ -280,6 +293,7 @@ public actor AgentBridge {
         let stream = streams.removeValue(forKey: runID)
         lastSequences.removeValue(forKey: runID)
         requestRuns = requestRuns.filter { $0.value != runID }
+        toolReplies = toolReplies.filter { $0.value != runID }
         cancellationWatchdogs.removeValue(forKey: runID)?.cancel()
         if let error { stream?.finish(throwing: error) } else { stream?.finish() }
         if let permit = permits.removeValue(forKey: runID) {
@@ -376,6 +390,13 @@ public actor AgentBridge {
             activatePendingRuntimeIfIdle()
             return
         }
+        if let id = message.id, let runID = toolReplies.removeValue(forKey: id) {
+            if message.error != nil {
+                streams[runID]?.finish(throwing: AgentBridgeError.unavailable("运行时未接收工具结果，请重试。"))
+                cancel(runID: runID)
+            }
+            return
+        }
         if let id = message.id, let runID = requestRuns.removeValue(forKey: id), let failure = message.error {
             finishRun(runID, error: AgentBridgeError.unavailable(failure.message))
             return
@@ -388,13 +409,18 @@ public actor AgentBridge {
         lastSequences[event.runID] = event.sequence
         switch event.type {
         case "completed":
-            stream.yield(event)
-            finishRun(event.runID)
+            if case .dropped = stream.yield(event) {
+                finishRun(event.runID, error: AgentBridgeError.unavailable("模型返回过快，请缩短回答后重试。"))
+            } else { finishRun(event.runID) }
         case "cancelled":
             finishRun(event.runID, error: CancellationError())
         case "error":
             finishRun(event.runID, error: AgentBridgeError.unavailable(event.message ?? "Agent 运行失败。"))
-        default: stream.yield(event)
+        default:
+            if case .dropped = stream.yield(event) {
+                stream.finish(throwing: AgentBridgeError.unavailable("模型返回过快，请缩短回答后重试。"))
+                cancel(runID: event.runID)
+            }
         }
     }
 
@@ -412,6 +438,7 @@ public actor AgentBridge {
         streams.removeAll()
         lastSequences.removeAll()
         requestRuns.removeAll()
+        toolReplies.removeAll()
         if process?.isRunning == true { process?.terminate() }
         process = nil
         stdin = nil

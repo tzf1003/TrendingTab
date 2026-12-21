@@ -4,6 +4,7 @@ import WebKit
 import XCTest
 import TrendingTabCore
 import TrendingTabIntelligence
+import TrendingTabKit
 
 private actor DeferredArticle {
     private var continuation: CheckedContinuation<Void, Never>?
@@ -925,13 +926,18 @@ final class BrowserWorkspaceTests: XCTestCase {
         let observation = try await broker.execute(request(.observeAIPage, ["tabID": agent.id.uuidString]),
                                                    runID: "run", itemID: "item", taskTitle: "研究")
         let section = try reference("可展开区域标识：", in: observation)
-        let expanded = try await broker.execute(request(.expandAISection, ["reference": section]),
-                                                runID: "run", itemID: "item", taskTitle: "研究")
+        let expansion = Task { try await broker.execute(request(.expandAISection, ["reference": section]),
+                                                   runID: "run", itemID: "item", taskTitle: "研究") }
+        try await waitUntil { broker.actionRequest != nil }
+        broker.resolveAction(true)
+        let expanded = try await expansion.value
         XCTAssertTrue(expanded.contains("区域已展开"), expanded)
         let afterExpansion = try await broker.execute(request(.readAIPage, ["tabID": agent.id.uuidString]),
                                                       runID: "run", itemID: "item", taskTitle: "研究")
         XCTAssertTrue(afterExpansion.contains("展开后的正文"), afterExpansion)
-        let link = try reference("链接标识：", in: observation)
+        let refreshed = try await broker.execute(request(.observeAIPage, ["tabID": agent.id.uuidString]),
+                                                  runID: "run", itemID: "item", taskTitle: "研究")
+        let link = try reference("链接标识：", in: refreshed)
         let opened = try await broker.execute(request(.openAIPageLink, ["reference": link]),
                                               runID: "run", itemID: "item", taskTitle: "研究")
         XCTAssertTrue(opened.contains("页面已打开"), opened)
@@ -1038,6 +1044,355 @@ final class BrowserWorkspaceTests: XCTestCase {
         let finished = try await broker.execute(request(.scrollAIPage, ["tabID": tab.id.uuidString, "direction": "down"]),
                                                 runID: "run", itemID: "item", taskTitle: "研究")
         XCTAssertTrue(finished.contains("已结束"), finished)
+    }
+
+    func testUserPageAttachmentIsBoundToSnapshotAndNeverReplayedAsResearch() async throws {
+        let (server, base) = try fixture()
+        defer { server.terminate() }
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent(), researchURLAllowed: { _ in true })
+        let broker = BrowserToolBroker(workspace: workspace)
+        let tab = workspace.newTab(url: base.appendingPathComponent("sensitive"))
+        try await waitUntil { tab.finishedRevision > 0 && !tab.webView.isLoading }
+        let first = try XCTUnwrap(broker.selectedPageAttachment(itemID: "story"))
+        workspace.noteUserInteraction(in: tab)
+        do {
+            _ = try await broker.readAttachment(first, itemID: "story")
+            XCTFail("Interaction after granting access must invalidate the selection")
+        } catch { XCTAssertTrue(broker.evidence.records.isEmpty) }
+        let selection = try XCTUnwrap(broker.selectedPageAttachment(itemID: "story"))
+        do {
+            _ = try await broker.readAttachment(selection, itemID: "other")
+            XCTFail("A different story must not receive the selection")
+        } catch { XCTAssertTrue(broker.evidence.records.isEmpty) }
+        let material = try await broker.readAttachment(selection, itemID: "story").text
+        XCTAssertTrue(material.contains("可引用的新闻正文"))
+        XCTAssertFalse(material.contains("输入区已有内容"))
+        XCTAssertFalse(material.contains("正在编辑的内容"))
+        XCTAssertEqual(broker.evidence.citations(in: material, itemID: "story").valid.count, 1)
+        XCTAssertTrue(broker.researchContext(itemID: "story").isEmpty)
+        XCTAssertNil(broker.permission)
+        workspace.closeAll()
+        XCTAssertTrue(workspace.tabs.isEmpty)
+    }
+
+    func testSmallContextContinuationStartsAfterTheLastDeliveredCharacter() async throws {
+        let (server, base) = try fixture()
+        defer { server.terminate() }
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent(), researchURLAllowed: { _ in true })
+        let broker = BrowserToolBroker(workspace: workspace)
+        defer { broker.shutdown() }
+        let inputs = broker.chatInputs(itemID: "story", title: "报道", storyURL: base.appendingPathComponent("long"),
+                                       research: true, retry: false)
+        let prepare = try XCTUnwrap(inputs.loader)
+        let handler = try XCTUnwrap(inputs.handler)
+        let page = try await AnalysisMaterialBudget.$pageBytes.withValue(1_300) { try await prepare() }
+        let first = page.text
+        let sent = first.filter { $0 == "甲" }.count
+        XCTAssertEqual(page.coverage, .excerpt(sent))
+        XCTAssertGreaterThan(sent, 0)
+        XCTAssertLessThan(first.utf8.count, 1_300)
+        XCTAssertTrue(first.contains("下一段位置：\(sent)"), String(first.prefix(250)))
+        let tab = try XCTUnwrap(workspace.tabs.first)
+        let read = try request(.readAIPage, ["tabID": tab.id.uuidString, "offset": String(sent)])
+        let second = try await AnalysisMaterialBudget.$pageBytes.withValue(1_100) { try await handler(read, "actual") }
+        let more = second.filter { $0 == "甲" }.count
+        XCTAssertGreaterThan(more, 0)
+        XCTAssertLessThan(second.utf8.count, 1_100)
+        XCTAssertTrue(second.contains("下一段位置：\(sent + more)"), String(second.prefix(250)))
+        inputs.finish("actual")
+    }
+
+    func testPreparedStoryAllowsContinuationOnlyForItsUnchangedPage() async throws {
+        let (server, base) = try fixture()
+        defer { server.terminate() }
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent(), researchURLAllowed: { _ in true })
+        let broker = BrowserToolBroker(workspace: workspace)
+        defer { broker.shutdown() }
+        let inputs = broker.chatInputs(itemID: "story", title: "报道", storyURL: base.appendingPathComponent("long"),
+                                       research: true, retry: false)
+        let prepare = try XCTUnwrap(inputs.loader)
+        let handler = try XCTUnwrap(inputs.handler)
+        let first = try await prepare().text
+        XCTAssertTrue(first.contains("下一段位置：8000"))
+        let tab = try XCTUnwrap(workspace.tabs.first)
+        let read = try request(.readAIPage, ["tabID": tab.id.uuidString, "offset": "8000"])
+        let next = try await handler(read, "actual")
+        XCTAssertTrue(next.contains("终点"), String(next.prefix(150)))
+        _ = try await tab.webView.evaluateJavaScript("document.querySelector('article').append('发生变化'); true")
+        let changed = try await handler(read, "actual")
+        XCTAssertTrue(changed.contains("已变化"))
+        inputs.finish("actual")
+    }
+
+    func testBingSearchRegistersPublisherInsteadOfTrackingPage() async throws {
+        let (server, base) = try fixture()
+        defer { server.terminate() }
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent(), researchURLAllowed: { _ in true })
+        let broker = BrowserToolBroker(workspace: workspace)
+        defer { broker.shutdown() }
+        let page = base.appendingPathComponent("search-result")
+        _ = try await broker.execute(request(.openAIPage, ["url": page.absoluteString]), runID: "bing", itemID: "item", taskTitle: "搜索")
+        let tab = try XCTUnwrap(workspace.tabs.first)
+        let target = base.appendingPathComponent("article").appending(queryItems: [URLQueryItem(name: "key", value: "test-query")])
+        let encoded = Data(target.absoluteString.utf8).base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        _ = try await tab.webView.evaluateJavaScript("document.querySelector('h2 a').href='https://www.bing.com/ck/a?x=1&u=a1\(encoded)&ntb=1'; true")
+        let results = try await broker.extractSearchResults(tab, engine: "bing", runID: "bing", itemID: "item")
+        let record = try XCTUnwrap(broker.evidence.records.first)
+        XCTAssertEqual(record.url, target)
+        XCTAssertFalse(results.contains("bing.com/ck"))
+        XCTAssertFalse(results.contains("test-query"))
+        guard record.url == target else { return }
+        let followed = try await broker.execute(request(.openSearchResult, ["resultID": record.id]), runID: "bing", itemID: "item", taskTitle: "搜索")
+        XCTAssertTrue(followed.contains("页面已打开"), followed)
+        XCTAssertEqual(workspace.tabs.last?.webView.url, target)
+    }
+
+    func testDirectChatUsesOnlyExplicitPageAndRetryRequestsAReattachment() async throws {
+        let (server, base) = try fixture()
+        defer { server.terminate() }
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent(), researchURLAllowed: { _ in true })
+        let broker = BrowserToolBroker(workspace: workspace)
+        let url = base.appendingPathComponent("sensitive")
+        let tab = workspace.newTab(url: url)
+        try await waitUntil { !tab.webView.isLoading && tab.finishedRevision > 0 }
+        func inputs(retry: Bool = false) -> BrowserToolBroker.ChatInputs {
+            broker.chatInputs(itemID: "story", title: "新闻", storyURL: url, research: false, retry: retry)
+        }
+        XCTAssertNil(inputs().loader)
+        _ = try await broker.prepareStory(base.appendingPathComponent("article"), itemID: "story")
+        XCTAssertFalse(broker.researchContext(itemID: "story").isEmpty)
+        XCTAssertNotNil(broker.selectedPageAttachment(itemID: "story"))
+        let attached = inputs()
+        XCTAssertNil(attached.handler)
+        XCTAssertTrue(attached.research.isEmpty)
+        let load = try XCTUnwrap(attached.loader)
+        let material = try await load()
+        XCTAssertTrue(material.text.contains("可引用的新闻正文"))
+        guard case .readable(let count) = material.coverage else { return XCTFail("Expected readable page text") }
+        XCTAssertGreaterThan(count, 0)
+        XCTAssertEqual(attached.evidenceIDs().count, 1)
+        let retry = inputs(retry: true)
+        do {
+            _ = try await XCTUnwrap(retry.loader)()
+            XCTFail("A retry should ask the user to attach the page again")
+        } catch {
+            XCTAssertTrue((error as? SourceFailure)?.message.contains("重新附上") == true)
+        }
+        XCTAssertNil(inputs().loader)
+        XCTAssertTrue(inputs().evidenceIDs().isEmpty)
+        broker.shutdown()
+        XCTAssertTrue(workspace.tabs.isEmpty)
+        XCTAssertTrue(broker.evidence.records.isEmpty)
+    }
+
+    private func piChatFixture(base: URL) throws -> (AnalysisChatModel, AIConnection) {
+        let environment = ProcessInfo.processInfo.environment
+        guard let node = environment["TRENDINGTAB_TEST_NODE"], let runtime = environment["TRENDINGTAB_TEST_RUNTIME"] else {
+            if environment["TRENDINGTAB_REQUIRE_PI_INTEGRATION"] == "1" { XCTFail("Missing Pi runtime") }
+            throw XCTSkip("Pi integration requires the test runtime")
+        }
+        let bridge = AgentBridge(executableURL: URL(fileURLWithPath: node), scriptURL: URL(fileURLWithPath: runtime))
+        let connection = AIConnection(name: "Fixture", kind: .openAIChat, baseURL: base.appendingPathComponent("v1"),
+                                      model: "mock", credentialAccount: "fixture")
+        return (AnalysisChatModel(agentBridge: bridge), connection)
+    }
+
+    func testPiDirectPageAppearsOnlyOnceWhileTheNextQuestionKeepsHistory() async throws {
+        let (server, base) = try fixture()
+        defer { server.terminate() }
+        let (chat, connection) = try piChatFixture(base: base)
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent(), researchURLAllowed: { _ in true })
+        let broker = BrowserToolBroker(workspace: workspace)
+        let story = base.appendingPathComponent("delayed-article")
+        let user = workspace.newTab(url: story)
+        try await waitUntil { user.finishedRevision > 0 && !user.webView.isLoading }
+        defer { chat.clearAll(); broker.shutdown() }
+        let item = "story"
+        XCTAssertNotNil(broker.selectedPageAttachment(itemID: item))
+        for (query, expected) in [("仅核对本次附件", "已核对附件"), ("检查附件复用", "只保留了之前的问答")] {
+            let input = broker.chatInputs(itemID: item, title: "核对", storyURL: story, research: false, retry: false)
+            chat.send(query, itemID: item, evidence: "榜单标题", connection: connection, credential: "fixture",
+                      researchContext: input.research, toolHandler: input.handler, pageLoader: input.loader,
+                      onRunFinished: input.finish, evidenceSnapshot: input.evidenceIDs)
+            try await waitUntil { !chat.session(for: item).isStreaming }
+            let session = chat.session(for: item)
+            XCTAssertNil(session.error)
+            XCTAssertEqual(session.messages.last?.text, expected)
+            XCTAssertNil(broker.attachment)
+            XCTAssertTrue(broker.researchContext(itemID: item).isEmpty)
+        }
+        XCTAssertEqual(workspace.tabs.map(\.id), [user.id])
+        XCTAssertEqual(chat.session(for: item).modelRequests, 2)
+    }
+
+    func testPiChatReceivesPreparedStoryThenCallsBrowserAndAnswersWithEvidence() async throws {
+        let (server, base) = try fixture()
+        defer { server.terminate() }
+        let (chat, connection) = try piChatFixture(base: base)
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent(), researchURLAllowed: { _ in true })
+        let broker = BrowserToolBroker(workspace: workspace)
+        defer { chat.clearAll(); broker.shutdown() }
+        let user = workspace.newTab(url: base.appendingPathComponent("sensitive"))
+        try await waitUntil { user.finishedRevision > 0 }
+        let story = base.appendingPathComponent("delayed-article")
+        let item = "selected-story"
+        let inputs = broker.chatInputs(itemID: item, title: "核对", storyURL: story, research: true, retry: false)
+        let handler = try XCTUnwrap(inputs.handler)
+        var tools = [String]()
+        chat.send("核对动态报道", itemID: item, evidence: "榜单标题", connection: connection, credential: "fixture",
+                  toolHandler: { request, runID in
+                      tools.append(request.name)
+                      return try await handler(request, runID)
+                  }, pageLoader: inputs.loader, onRunFinished: inputs.finish,
+                  evidenceSnapshot: inputs.evidenceIDs)
+        try await waitUntil { !chat.session(for: item).isStreaming }
+        let result = chat.session(for: item)
+        XCTAssertNil(result.error)
+        XCTAssertEqual(tools, ["list_ai_pages", "find_ai_page"])
+        XCTAssertEqual(result.messages.last?.text, "原文与查找结果一致 [E1]")
+        XCTAssertEqual(result.messages.first?.initialPage, .readable(9))
+        XCTAssertEqual(result.modelRequests, 3)
+        XCTAssertTrue(result.messages.last?.evidenceIDs.contains("E1") == true)
+        XCTAssertTrue(broker.researchContext(itemID: item).contains("延迟加载的报道正文"))
+        XCTAssertEqual(workspace.selectedID, user.id)
+        XCTAssertEqual(workspace.tabs.count, 2)
+        broker.endSession(itemID: item)
+        XCTAssertEqual(workspace.tabs.map(\.id), [user.id])
+    }
+
+    func testPiSearchReadsTheSelectedResultAndCitesItsPageText() async throws {
+        let (server, base) = try fixture()
+        defer { server.terminate() }
+        let (chat, connection) = try piChatFixture(base: base)
+        let live = ProcessInfo.processInfo.environment["TRENDINGTAB_TEST_PI_LIVE_SEARCH"] == "1"
+        let workspace = live ? BrowserWorkspace(dataStore: .nonPersistent()) :
+            BrowserWorkspace(dataStore: .nonPersistent(), researchURLAllowed: { $0.host == base.host })
+        let broker = BrowserToolBroker(workspace: workspace, searchProvider: { .web }, webSearchDestination: { search in
+            if !live { return (.bing, base.appendingPathComponent("search-result"), false) }
+            let destination = try ResearchWebSearch.destination(engine: .bing, request: search)
+            return (.bing, destination.url, destination.timeFilterRequested)
+        })
+        defer { chat.clearAll(); broker.shutdown() }
+        let user = workspace.newTab(url: base.appendingPathComponent("sensitive"))
+        try await waitUntil { user.finishedRevision > 0 }
+        let item = "search"
+        let input = broker.chatInputs(itemID: item, title: "查证", storyURL: nil, research: true, retry: false)
+        let handler = try XCTUnwrap(input.handler)
+        var tools = [String]()
+        chat.send(live ? "搜索并核对正文 apple.com" : "搜索并核对正文", itemID: item, evidence: "榜单标题 macOS",
+                  connection: connection, credential: "fixture", toolHandler: { request, runID in
+                      tools.append(request.name)
+                      return try await handler(request, runID)
+                  }, pageLoader: input.loader, onRunFinished: input.finish, evidenceSnapshot: input.evidenceIDs)
+        for _ in 0..<(live ? 900 : 100) where chat.session(for: item).isStreaming {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let session = chat.session(for: item)
+        XCTAssertFalse(session.isStreaming)
+        XCTAssertNil(session.error)
+        XCTAssertEqual(tools, ["search_web", "open_search_result", "read_ai_page"])
+        XCTAssertEqual(session.modelRequests, 4)
+        let answer = try XCTUnwrap(session.messages.last)
+        let citations = broker.evidence.citations(in: answer.text, itemID: item, allowedEvidenceIDs: answer.evidenceIDs)
+        let page = try XCTUnwrap(citations.valid.first, "Missing a page citation")
+        XCTAssertEqual(page.level, .pageText)
+        XCTAssertEqual(citations.valid.count, 1)
+        XCTAssertTrue(citations.unknown.isEmpty)
+        XCTAssertTrue(broker.evidence.records.contains { $0.level == .searchSnippet && $0.id != page.id })
+        XCTAssertFalse(page.excerpt.isEmpty)
+        if live {
+            let host = try XCTUnwrap(page.url.host)
+            XCTAssertTrue(host == "apple.com" || host.hasSuffix(".apple.com"))
+            print("Pi search: \(host), \(session.modelRequests) requests, \(tools.joined(separator: " -> ")), [\(page.id)]")
+        } else {
+            XCTAssertTrue(page.excerpt.contains("游客内容"))
+        }
+        XCTAssertEqual(workspace.selectedID, user.id)
+    }
+
+    func testOpeningStorySuppliesCitableBodyAndReusesOnlyTheCurrentConversation() async throws {
+        let (server, base) = try fixture()
+        defer { server.terminate() }
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent(), researchURLAllowed: { _ in true })
+        let broker = BrowserToolBroker(workspace: workspace)
+        let user = workspace.newTab()
+        let url = try XCTUnwrap(URL(string: base.absoluteString + "/sensitive?session=private#fragment"))
+        for run in ["first", "again"] {
+            let material = try await broker.execute(request(.openCurrentStory), runID: run, itemID: "news",
+                                                    taskTitle: "读报道", currentStoryURL: url)
+            XCTAssertTrue(material.contains("可引用的新闻正文"), material)
+            XCTAssertTrue(material.contains("证据编号"), material)
+            for excluded in ["正在编辑的内容", "输入区已有内容", "侧栏个人信息", "session=private", "fragment"] {
+                XCTAssertFalse(material.contains(excluded))
+            }
+            let page = try XCTUnwrap(workspace.tabs.last)
+            let reread = try await broker.execute(request(.readAIPage, ["tabID": page.id.uuidString]),
+                                                  runID: run, itemID: "news", taskTitle: "读报道")
+            XCTAssertEqual(broker.evidence.citations(in: reread, itemID: "news").valid.first?.id,
+                           broker.evidence.citations(in: material, itemID: "news").valid.first?.id)
+            broker.finishRun(run)
+        }
+        XCTAssertEqual(workspace.tabs.count, 2)
+        XCTAssertEqual(workspace.selectedID, user.id)
+        XCTAssertFalse(broker.researchContext(itemID: "other").contains("可引用的新闻正文"))
+        let preview = try XCTUnwrap(workspace.tabs.last)
+        workspace.takeControl(preview)
+        _ = try await broker.execute(request(.openCurrentStory), runID: "after-takeover", itemID: "news",
+                                     taskTitle: "读报道", currentStoryURL: url)
+        XCTAssertNotEqual(workspace.tabs.last?.id, preview.id)
+        broker.endSession(itemID: "news")
+        XCTAssertEqual(workspace.tabs.map(\.id), [user.id, preview.id])
+        XCTAssertTrue(broker.evidence.records.isEmpty)
+    }
+
+    func testFollowUpKeepsItsRecentlyReusedPageWhenNewResearchStarts() async throws {
+        let (server, base) = try fixture()
+        defer { server.terminate() }
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent(), researchURLAllowed: { _ in true })
+        let broker = BrowserToolBroker(workspace: workspace)
+        defer { broker.shutdown() }
+        let story = base.appendingPathComponent("long")
+        _ = try await broker.prepareStory(story, itemID: "news")
+        let article = try XCTUnwrap(workspace.tabs.first)
+        for index in 1...3 {
+            _ = try await broker.prepareStory(base.appendingPathComponent("other\(index)"), itemID: "news")
+        }
+        let followUp = broker.chatInputs(itemID: "news", title: "新闻", storyURL: story, research: true, retry: false)
+        let preloaded = try await XCTUnwrap(followUp.loader)()
+        XCTAssertTrue(preloaded.text.contains(article.id.uuidString))
+        _ = try await broker.prepareStory(base.appendingPathComponent("other4"), itemID: "news")
+        XCTAssertEqual(workspace.tabs.count, 4)
+        let read = try request(.readAIPage, ["tabID": article.id.uuidString, "offset": "8000"])
+        let next = try await XCTUnwrap(followUp.handler)(read, "follow-up")
+        XCTAssertTrue(next.contains("终点"), String(next.prefix(135)))
+        followUp.finish("follow-up")
+    }
+
+    func testFinishedResearchReleasesOldWebViewsAndKeepsUserOwnedPages() async throws {
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent())
+        let broker = BrowserToolBroker(workspace: workspace)
+        let user = workspace.newTab()
+        let pinned = workspace.newTab(owner: .agent, taskID: "run0", select: false)
+        pinned.pinned = true
+        let preview = workspace.newTab(owner: .agent, taskID: "run0")
+        let taken = workspace.newTab(owner: .agent, taskID: "run0", select: false)
+        workspace.takeControl(taken)
+        weak var oldest: BrowserWorkspace.Tab?
+        weak var oldestView: WKWebView?
+        for index in 0..<14 {
+            let run = "run\(index)"
+            _ = try await broker.execute(request(.listAIPages), runID: run, itemID: "story\(index)", taskTitle: "研究")
+            let page = workspace.newTab(owner: .agent, taskID: run, select: false)
+            if index == 0 { oldest = page; oldestView = page.webView }
+            broker.finishRun(run)
+        }
+        XCTAssertLessThanOrEqual(workspace.tabs.count, 12)
+        XCTAssertTrue([user, pinned, preview, taken].allSatisfy { tab in workspace.tabs.contains { $0 === tab } })
+        XCTAssertEqual(workspace.selectedID, preview.id)
+        try await waitUntil("An evicted tab and its WebKit view must both be released") {
+            oldest == nil && oldestView == nil
+        }
     }
 
     func testFollowUpReusesConversationPagesWithFreshReferences() async throws {
@@ -1514,6 +1869,41 @@ final class BrowserWorkspaceTests: XCTestCase {
         XCTAssertEqual(workspace.selectedID, user.id)
     }
 
+    func testSwitchingOrClosingConversationDismissesPendingAccessAndBlocksHiddenRequests() async throws {
+        let (server, base) = try fixture()
+        defer { server.terminate() }
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent(), researchURLAllowed: { _ in true })
+        let broker = BrowserToolBroker(workspace: workspace)
+        defer { broker.shutdown() }
+        let user = workspace.newTab(url: base.appendingPathComponent("approval-button"))
+        try await waitUntil { user.finishedRevision > 0 && !user.webView.isLoading }
+        broker.presentConversation("a")
+        XCTAssertNotNil(broker.selectedPageAttachment(itemID: "a"))
+        let access = try request(.requestUserPage, ["access": "operate", "reason": "操作"])
+        let pending = Task { try await broker.execute(access, runID: "one", itemID: "a", taskTitle: "甲") }
+        try await waitUntil { broker.permission != nil }
+        broker.presentConversation("b")
+        let denied = try await pending.value
+        XCTAssertFalse(denied.contains("已授权"), denied)
+        XCTAssertNil(broker.permission)
+        XCTAssertNil(broker.attachment)
+        let hidden = Task { try await broker.execute(access, runID: "one", itemID: "a", taskTitle: "甲") }
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertNil(broker.permission)
+        broker.resolvePermission(.deny)
+        let blocked = try await hidden.value
+        XCTAssertFalse(blocked.contains("已授权"), blocked)
+        let second = Task { try await broker.execute(access, runID: "two", itemID: "b", taskTitle: "乙") }
+        try await waitUntil { broker.permission != nil }
+        broker.shutdown()
+        let closed = try await second.value
+        XCTAssertFalse(closed.contains("已授权"), closed)
+        XCTAssertNil(broker.permission)
+        XCTAssertTrue(workspace.tabs.isEmpty)
+        let late = try await broker.execute(access, runID: "late", itemID: "b", taskTitle: "乙")
+        XCTAssertTrue(late.contains("已结束"), late)
+    }
+
     func testEndingRunRejectsPendingUserGrant() async throws {
         let (server, base) = try fixture()
         defer { server.terminate() }
@@ -1529,6 +1919,24 @@ final class BrowserWorkspaceTests: XCTestCase {
         XCTAssertNil(broker.permission)
         let next = try await broker.execute(request(.observeAIPage, ["tabID": user.id.uuidString]), runID: "run", itemID: "item", taskTitle: "任务")
         XCTAssertTrue(next.contains("已结束"), next)
+    }
+
+    func testSwitchAfterApprovalBeforeResumeDoesNotRestoreUserGrant() async throws {
+        let (server, base) = try fixture()
+        defer { server.terminate() }
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent(), researchURLAllowed: { _ in true })
+        let broker = BrowserToolBroker(workspace: workspace)
+        defer { broker.shutdown() }
+        let tab = workspace.newTab(url: base.appendingPathComponent("approval-button"))
+        try await waitUntil { tab.finishedRevision > 0 && !tab.webView.isLoading }
+        broker.presentConversation("a")
+        let pending = Task { try await broker.execute(request(.requestUserPage, ["access": "operate", "reason": "操作"]), runID: "run", itemID: "a", taskTitle: "任务") }
+        try await waitUntil { broker.permission != nil }
+        broker.resolvePermission(.operateForRun)
+        broker.presentConversation("b")
+        broker.presentConversation("a")
+        let result = try await pending.value
+        XCTAssertFalse(result.contains("已授权"), result)
     }
 
     func testEndingSessionAfterApprovalCannotRestoreUserGrant() async throws {
@@ -1780,6 +2188,25 @@ final class BrowserWorkspaceTests: XCTestCase {
         XCTAssertTrue(afterTakeover.contains("权限已失效"), afterTakeover)
     }
 
+    func testReadableMainDocumentIsNotHeldUpByASlowImage() async throws {
+        let (server, base) = try fixture()
+        defer { server.terminate() }
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent(), researchURLAllowed: { _ in true })
+        let broker = BrowserToolBroker(workspace: workspace)
+        defer { broker.shutdown() }
+        let user = workspace.newTab(url: base.appendingPathComponent("article"))
+        try await waitUntil { user.finishedRevision > 0 }
+        let start = ContinuousClock.now
+        let result = try await broker.prepareStory(base.appendingPathComponent("article-with-slow-image"), itemID: "story").text
+        XCTAssertLessThan(start.duration(to: .now), .seconds(10))
+        XCTAssertTrue(result.contains("主要报道已经完整到达"), result)
+        let tab = try XCTUnwrap(workspace.tabs.first { $0.owner == .agent })
+        XCTAssertFalse(tab.webView.isLoading)
+        XCTAssertEqual(tab.finishedRevision, tab.navigationRevision)
+        XCTAssertEqual(workspace.selectedID, user.id)
+        XCTAssertEqual(broker.evidence.records.count, 1)
+    }
+
     func testResearchWaitsForDelayedArticleText() async throws {
         let (server, base) = try fixture()
         defer { server.terminate() }
@@ -1990,21 +2417,39 @@ final class BrowserWorkspaceTests: XCTestCase {
         }
     }
 
+    func testWebSearchRetriesStalledEmptyListingOnceInTheSameTab() async throws {
+        let (server, base) = try fixture()
+        defer { server.terminate() }
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent(), researchURLAllowed: { _ in true })
+        let broker = BrowserToolBroker(workspace: workspace, searchProvider: { .web }, webSearchDestination: { _ in
+            (.bing, base.appendingPathComponent("search-stalled"), false)
+        })
+        defer { broker.shutdown() }
+        let result = try await broker.execute(request(.searchWeb, ["query": "测试"]), runID: "run", itemID: "item", taskTitle: "测试")
+        XCTAssertTrue(result.contains("搜索结果已就绪"), result)
+        XCTAssertEqual(workspace.tabs.count, 1)
+        XCTAssertEqual(workspace.tabs.first?.navigationRevision, 2)
+        XCTAssertEqual(broker.evidence.records.count, 1)
+    }
+
     func testLiveBingSearchExtractionWhenConfigured() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard environment["TRENDINGTAB_TEST_LIVE_BING"] == "1" else {
             throw XCTSkip("Set TRENDINGTAB_TEST_LIVE_BING to exercise actual Bing search extraction.")
         }
         let workspace = BrowserWorkspace(dataStore: .nonPersistent())
-        let broker = BrowserToolBroker(workspace: workspace)
-        let search = ResearchSearchRequest(query: "macOS", timeRange: "day", domain: environment["TRENDINGTAB_TEST_LIVE_SEARCH_DOMAIN"])
-        if environment["TRENDINGTAB_TEST_LIVE_SEARCH_DOMAIN"] != nil { XCTAssertNotNil(search.domain, "The configured search domain must be valid.") }
-        let destination = try ResearchWebSearch.destination(engine: .bing, request: search)
-        let opened = try await broker.execute(request(.openAIPage, ["url": destination.url.absoluteString]), runID: "live-search", itemID: "live-search", taskTitle: "搜索验证")
-        XCTAssertTrue(opened.contains("页面已打开"), opened)
+        let broker = BrowserToolBroker(workspace: workspace, searchProvider: { .web }, webSearchDestination: { search in
+            let destination = try ResearchWebSearch.destination(engine: .bing, request: search)
+            return (.bing, destination.url, destination.timeFilterRequested)
+        })
+        defer { broker.shutdown() }
+        var arguments = ["query": "macOS", "timeRange": "day"]
+        arguments["domain"] = environment["TRENDINGTAB_TEST_LIVE_SEARCH_DOMAIN"]
+        let result = try await broker.execute(request(.searchWeb, arguments), runID: "live-search", itemID: "live-search", taskTitle: "搜索验证")
         let tab = try XCTUnwrap(workspace.tabs.first { $0.owner == .agent })
-        let result = try await broker.extractSearchResults(tab, engine: "bing", runID: "live-search", itemID: "live-search")
-        XCTAssertTrue(result.contains("结果标识："), result)
+        let ready = try? await tab.webView.callAsyncJavaScript("return document.readyState + '/' + (document.body?.innerText.length || 0);", arguments: [:], in: nil, contentWorld: .defaultClient)
+        print("Live search listing: status=\(tab.httpStatus ?? 0) document=\(ready as? String ?? "unknown") navigation=\(tab.navigationRevision)/\(tab.finishedRevision)")
+        guard result.contains("结果标识：") else { return XCTFail(result) }
         XCTAssertTrue(broker.evidence.records.contains { $0.level == .searchSnippet })
         let marker = try XCTUnwrap(result.range(of: "结果标识："))
         let reference = try XCTUnwrap(result[marker.upperBound...].split(separator: "\n").first).description
@@ -2019,7 +2464,7 @@ final class BrowserWorkspaceTests: XCTestCase {
             activity.add(attachment)
         }
         XCTAssertTrue(followed.contains("页面已打开"), followed)
-        if let domain = search.domain {
+        if let domain = arguments["domain"] {
             let host = openedTab.webView.url?.host?.lowercased() ?? ""
             XCTAssertTrue(host == domain || host.hasSuffix("." + domain), "Search result left the configured domain: \(host)")
         }
@@ -2230,6 +2675,25 @@ final class BrowserWorkspaceTests: XCTestCase {
         XCTAssertTrue(broker.evidence.records.isEmpty)
     }
 
+    func testWebSearchFiltersToTheRequestedDomainBeforeIssuingReferences() async throws {
+        let (server, base) = try fixture()
+        defer { server.terminate() }
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent(), researchURLAllowed: { _ in true })
+        let broker = BrowserToolBroker(workspace: workspace)
+        defer { broker.shutdown() }
+        let url = base.appendingPathComponent("search-result")
+        _ = try await broker.execute(request(.openAIPage, ["url": url.absoluteString]), runID: "search", itemID: "item", taskTitle: "搜索")
+        let tab = try XCTUnwrap(workspace.tabs.first)
+        _ = try await tab.webView.evaluateJavaScript("""
+            document.querySelector('ol').innerHTML = [
+              'notexample.com', 'example.com.another.org', 'news.example.com', 'example.com'
+            ].map(host => '<li class="b_algo"><h2><a href="https://' + host + '/">' + host + '</a></h2></li>').join(''); true
+            """)
+        let result = try await broker.extractSearchResults(tab, engine: "bing", runID: "search", itemID: "item", domain: "example.com")
+        XCTAssertFalse(result.contains("notexample.com"))
+        XCTAssertEqual(broker.evidence.records.compactMap { $0.url.host }, ["news.example.com", "example.com"])
+    }
+
     func testWebSearchDistinguishesVerificationFromEmptyAndAvailableResults() async throws {
         let (server, base) = try fixture()
         defer { server.terminate() }
@@ -2394,19 +2858,36 @@ final class BrowserWorkspaceTests: XCTestCase {
         let marker = try XCTUnwrap(observation.range(of: "可展开区域标识："))
         let suffix = observation[marker.upperBound...]
         let match = try XCTUnwrap(suffix.range(of: "[0-9A-F-]{36}", options: .regularExpression))
-        _ = try await broker.execute(request(.expandAISection, ["reference": String(suffix[match])]), runID: "run", itemID: "item", taskTitle: "测试")
-        // WebKit dispatches the toggle event asynchronously after expanding the details element.
-        var submissions = 0
-        for _ in 0..<40 {
+        let expand = try request(.expandAISection, ["reference": String(suffix[match])])
+        func submissions() async throws -> Int {
             let (data, _) = try await URLSession.shared.data(from: base.appendingPathComponent("stats"))
             let stats = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Int])
-            submissions = stats["submissions", default: 0]
-            if submissions > 0 { break }
-            try await Task.sleep(for: .milliseconds(50))
+            return stats["submissions", default: 0]
         }
-        XCTExpectFailure("WebKit 后台请求尚未纳入逐次确认控制；此测试应在实现可靠控制后转为普通断言。") {
-            XCTAssertEqual(submissions, 0)
-        }
+        let pending = Task { try await broker.execute(expand, runID: "run", itemID: "item", taskTitle: "测试") }
+        try await Task.sleep(for: .milliseconds(350))
+        let before = try await submissions()
+        XCTAssertEqual(before, 0)
+        XCTAssertEqual(broker.actionRequest?.title, "展开正文")
+        broker.resolveAction(false)
+        let result = try await pending.value
+        XCTAssertTrue(result.contains("拒绝"), result)
+        try await Task.sleep(for: .milliseconds(250))
+        let after = try await submissions()
+        XCTAssertEqual(after, 0)
+        let open = try await agent.webView.evaluateJavaScript("document.querySelector('details').open")
+        XCTAssertEqual(open as? Bool, false)
+        let fresh = try await broker.execute(request(.observeAIPage, ["tabID": agent.id.uuidString]), runID: "run", itemID: "item", taskTitle: "测试")
+        let freshMarker = try XCTUnwrap(fresh.range(of: "可展开区域标识："))
+        let newID = String(fresh[freshMarker.upperBound...].prefix(36))
+        let replace = Task { try await broker.execute(request(.expandAISection, ["reference": newID]), runID: "run", itemID: "item", taskTitle: "测试") }
+        try await waitUntil { broker.actionRequest != nil }
+        _ = try await agent.webView.evaluateJavaScript("const d = document.querySelector('details'); d.replaceWith(d.cloneNode(true)); true")
+        broker.resolveAction(true)
+        let changed = try await replace.value
+        XCTAssertTrue(changed.contains("变化"), changed)
+        let count = try await submissions()
+        XCTAssertEqual(count, 0)
     }
 
     func testResearchExpandsOnlyObservedSectionForItsOwnRun() async throws {
@@ -2432,7 +2913,10 @@ final class BrowserWorkspaceTests: XCTestCase {
         let reference = try await observeSection()
         let denied = try await broker.execute(request(.expandAISection, ["reference": reference]), runID: "other", itemID: "item", taskTitle: "测试")
         XCTAssertTrue(denied.contains("失效"), denied)
-        let opened = try await broker.execute(request(.expandAISection, ["reference": reference]), runID: "run", itemID: "item", taskTitle: "测试")
+        let pending = Task { try await broker.execute(request(.expandAISection, ["reference": reference]), runID: "run", itemID: "item", taskTitle: "测试") }
+        try await waitUntil { broker.actionRequest != nil }
+        broker.resolveAction(true)
+        let opened = try await pending.value
         XCTAssertTrue(opened.contains("已展开"), opened)
         XCTAssertEqual(workspace.selectedID, user.id)
         let text = try await broker.execute(request(.readAIPage, ["tabID": agent.id.uuidString]), runID: "run", itemID: "item", taskTitle: "测试")

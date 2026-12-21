@@ -155,7 +155,7 @@ public enum EventGrouper {
         return clusters.map { cluster in
             var result = cluster
             let reports = cluster.itemIDs.sorted().compactMap { byID[$0] }
-            result.independentSourceCount = Set(reports.map { $0.item.sourceID }).count
+            result.independentSourceCount = MajorEventEligibility.independentSourceCount(reports)
             result.materialFingerprint = reports.map { "\($0.id)\u{0}\($0.contentHash)" }.joined(separator: "\u{0}").sha256Prefix
             return result
         }

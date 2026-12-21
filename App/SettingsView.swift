@@ -10,6 +10,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
     case tabs
     case sources
     case refresh
+    case majorEvents
     case ai
     case browser
     case runtime
@@ -24,6 +25,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
         case .tabs: "榜单标签"
         case .sources: "数据源"
         case .refresh: "自动采集"
+        case .majorEvents: "重大事件"
         case .ai: "AI 分析"
         case .browser: "浏览器"
         case .runtime: "Agent 运行时"
@@ -38,6 +40,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
         case .tabs: "管理小组件和事件中心里的标签顺序与可见性。"
         case .sources: "查看各类来源的可用状态，并配置微信公众号订阅。"
         case .refresh: "设置采集间隔和自动采集行为。"
+        case .majorEvents: "定义值得关注的事件，设置榜单和提醒共用的判定条件。"
         case .ai: "配置模型连接，以及分类、摘要和深入分析任务。"
         case .browser: "管理应用内浏览器的网站数据和登录状态。"
         case .runtime: "查看运行时版本，检查更新或回退到上一版本。"
@@ -52,6 +55,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
         case .tabs: "rectangle.3.group"
         case .sources: "network"
         case .refresh: "arrow.triangle.2.circlepath"
+        case .majorEvents: "flag"
         case .ai: "sparkles"
         case .browser: "globe"
         case .runtime: "cpu"
@@ -66,6 +70,8 @@ struct SettingsView: View {
     @ObservedObject var model: TrendingAppModel
     @State private var selection: SettingsSection = .tabs
     @State private var interval = 15.0
+    @State private var majorDraft = TabFilter()
+    @State private var majorSaveMessage = ""
     @State private var connectionName = ""
     @State private var modelName = ""
     @State private var modelTimeout = 45
@@ -136,6 +142,7 @@ struct SettingsView: View {
         .tint(AppTheme.actionTint)
         .onAppear {
             interval = model.settings.refreshInterval / 60
+            majorDraft = model.majorEventFilter
             wechatURL = model.feeds.first(where: { $0.id == "wechat" })?.feedURL.absoluteString ?? ""
             mcpProfiles = MCPConfigurationStore.load()
         }
@@ -206,6 +213,7 @@ struct SettingsView: View {
         case .tabs: tabsSettings
         case .sources: sourcesSettings
         case .refresh: refreshSettings
+        case .majorEvents: majorEventSettings
         case .ai: aiSettings
         case .browser: browserSettings
         case .runtime: runtimeSettings
@@ -437,6 +445,82 @@ struct SettingsView: View {
         }
     }
 
+    private var majorEventSettings: some View {
+        let hasTab = model.tabs.contains { $0.kind == .majorEvents }
+        let definition = majorDraft.semanticPrompt ?? TabFilter.defaultMajorEventDefinition
+        let changed = majorDraft.majorEventDefinition != model.majorEventFilter.majorEventDefinition
+        let preview = model.events.filter { MajorEventEligibility.qualifies($0, filter: majorDraft) }.count
+        return VStack(alignment: .leading, spacing: 16) {
+            CardSurface {
+                VStack(alignment: .leading, spacing: 10) {
+                    SectionHeading(title: "什么算重大事件", detail: "写明你关心的领域、影响范围，以及哪些情况应排除。该定义会发送给自动分类模型。")
+                    TextEditor(text: Binding(get: { definition }, set: { majorDraft.semanticPrompt = $0 }))
+                        .font(.system(size: 14)).lineSpacing(3)
+                        .padding(6).frame(minHeight: 110)
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.secondary.opacity(0.24)))
+                        .accessibilityLabel("重大事件定义")
+                    HStack {
+                        Text("例如，关注影响全国供应链的政策变化，排除日常价格波动。")
+                        Spacer()
+                        Text("\(definition.count) / 2,000").monospacedDigit()
+                    }.font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            CardSurface {
+                VStack(alignment: .leading, spacing: 13) {
+                    SectionHeading(title: "入选条件", detail: "事件须符合定义，同时达到重要度、置信度和来源要求。")
+                    Stepper("最低重要度  \(majorDraft.minimumImportance) / 100", value: $majorDraft.minimumImportance, in: 0...100)
+                    Stepper("最低置信度  \(Int((majorDraft.minimumConfidence * 100).rounded()))%", value: Binding(
+                        get: { Int((majorDraft.minimumConfidence * 100).rounded()) },
+                        set: { majorDraft.minimumConfidence = Double($0) / 100 }
+                    ), in: 0...100)
+                    Stepper("至少 \(majorDraft.minimumIndependentSources) 个独立来源", value: $majorDraft.minimumIndependentSources, in: 1...8)
+                    Divider()
+                    DisclosureGroup("权威来源（已选 \(majorDraft.authoritativeSourceIDs.count) 个）") {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 142), alignment: .leading)], alignment: .leading, spacing: 10) {
+                            ForEach(SourceCatalog.providers(customFeeds: model.feeds), id: \.descriptor.id) { provider in
+                                let source = provider.descriptor
+                                Toggle(source.title, isOn: Binding(get: { majorDraft.authoritativeSourceIDs.contains(source.id) },
+                                    set: { checked in
+                                        majorDraft.authoritativeSourceIDs.removeAll { $0 == source.id }
+                                        if checked { majorDraft.authoritativeSourceIDs.append(source.id) }
+                                    }))
+                            }
+                        }.padding(.top, 10)
+                    }
+                    Text("只统计模型实际引用的报道，同一平台或同一原文按一个来源计算。引用任一权威来源即可满足来源要求。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            HStack {
+                Button("恢复默认") { majorDraft = TabFilter() }
+                Spacer()
+                Button("撤销编辑") { majorDraft = model.majorEventFilter }
+                    .disabled(majorDraft == model.majorEventFilter)
+                Button(hasTab ? "保存规则" : "保存并添加重大事件榜单") {
+                    do {
+                        try model.updateMajorEventRules(majorDraft)
+                        majorDraft = model.majorEventFilter
+                        majorSaveMessage = "规则已保存"
+                    } catch {
+                        majorSaveMessage = (error as? SourceFailure)?.message ?? "保存失败，请检查本地数据后重试。"
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(definition.trimmedNonEmpty() == nil || definition.count > 2_000 || (hasTab && majorDraft == model.majorEventFilter))
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                if !majorSaveMessage.isEmpty { Text(majorSaveMessage) }
+                Text(changed ? "修改定义后，当前事件将按新定义重新分类，受每日自动分析预算限制。" :
+                    "按已有评分和引用，当前有 \(preview) 个事件符合条件。调整门槛后即可重新筛选。")
+                if let coverage = model.majorEventAnalysisCoverage { Text(coverage) }
+            }.font(.callout).foregroundStyle(.secondary)
+        }
+        .onChange(of: majorDraft) { _, draft in
+            if draft != model.majorEventFilter { majorSaveMessage = "" }
+        }
+    }
+
     private var aiSettings: some View {
         VStack(spacing: 16) {
             CardSurface {
@@ -465,7 +549,7 @@ struct SettingsView: View {
                         get: { model.settings.automaticSummaryReadOriginal },
                         set: { value in updateSettings { $0.automaticSummaryReadOriginal = value } }
                     ))
-                    Text("重大事件摘要最多匿名读取 3 篇原文，每篇使用最多 6,000 字摘录并发送给摘要模型。读取失败时使用已有材料；正文只在本轮内存中保留。")
+                    Text("重大事件摘要最多匿名读取 3 篇原文，每篇最多发送 6,000 字摘录给摘要模型。网页响应会写入临时文件，读取结束后应用会尝试删除。读取失败时使用已有材料。")
                         .font(.caption).foregroundStyle(.secondary)
                     if model.unknownAutomaticRuns > 0 {
                         HStack {
