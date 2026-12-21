@@ -347,6 +347,27 @@ final class CoreTests: XCTestCase {
         XCTAssertThrowsError(try EventSummaryParser.parse(#"{"summary":" ","evidenceIDs":["known"]}"#, allowedEvidence: ["known"]))
     }
 
+    func testBaiduReportIdentityFollowsTheTopicAcrossRankChanges() throws {
+        let board = BoardDescriptor(id: "baidu.realtime", sourceID: "baidu", title: "热搜")
+        let original = """
+        <!--s-data:{"cards":[{"content":[{"index":1,"word":"卫星发射"},{"index":2,"word":"音乐节开幕"}]}]}-->
+        """
+        let reordered = """
+        <!--s-data:{"cards":[{"content":[{"index":1,"word":"音乐节开幕"},{"index":2,"word":"卫星发射"}]}]}-->
+        """
+        let fallback = """
+        <span class="c-single-text-ellipsis">音乐节开幕</span><span class="c-single-text-ellipsis">卫星发射</span>
+        """
+        let first = try BaiduSourceProvider.parse(Data(original.utf8), board: board)
+        XCTAssertEqual(first.count, 2)
+        for html in [reordered, fallback] {
+            let next = try BaiduSourceProvider.parse(Data(html.utf8), board: board)
+            XCTAssertEqual(next.map(\.rank), [1, 2])
+            XCTAssertEqual(next.map(\.id), first.reversed().map(\.id))
+            XCTAssertNotEqual(next.first?.id, first.first?.id)
+        }
+    }
+
     func testRSSAndBaiduFixtures() throws {
         let rss = """
         <rss><channel><item><title>蓝点测试</title><link>https://www.landiannews.com/a</link><pubDate>Wed, 04 Nov 2026 01:00:00 +0800</pubDate><description>摘要</description></item></channel></rss>

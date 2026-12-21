@@ -518,15 +518,41 @@ public final class TrendingAppModel: ObservableObject {
         now.addingTimeInterval(-max(settings.refreshInterval * 2, 30 * 60))
     }
 
+    // A split can send reports from one event to several groups. Assign each
+    // previous identity once, before choosing the oldest ID for each merge.
+    private static func previousEventsByGroup(existing: [EventCluster], grouped: [EventCluster]) -> [[EventCluster]] {
+        var groupByItem: [String: Int] = [:]
+        for (index, cluster) in grouped.enumerated() {
+            for id in cluster.itemIDs { groupByItem[id] = index }
+        }
+        var matches = Array(repeating: [EventCluster](), count: grouped.count)
+        for previous in existing {
+            var overlap: [Int: Int] = [:]
+            for id in previous.itemIDs {
+                if let index = groupByItem[id] { overlap[index, default: 0] += 1 }
+            }
+            let best = overlap.max { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value < rhs.value }
+                let leftTitleMatches = grouped[lhs.key].title == previous.title
+                let rightTitleMatches = grouped[rhs.key].title == previous.title
+                if leftTitleMatches != rightTitleMatches { return rightTitleMatches }
+                return lhs.key > rhs.key
+            }
+            if let best { matches[best.key].append(previous) }
+        }
+        return matches
+    }
+
     private func merge(existing: [EventCluster], grouped: [EventCluster]) -> [EventCluster] {
         let now = Date()
         var redirects = eventIDRedirects
-        let merged = grouped.map { cluster in
-            let matches = existing.filter { !$0.itemIDs.filter(cluster.itemIDs.contains).isEmpty }
+        let previous = Self.previousEventsByGroup(existing: existing, grouped: grouped)
+        let merged = zip(grouped, previous).map { cluster, matches in
             if let match = matches.min(by: { lhs, rhs in
                 if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
                 return lhs.id.uuidString < rhs.id.uuidString
             }) {
+                redirects.removeValue(forKey: match.id)
                 let mergedIDs = Set(matches.map(\.id))
                 for previous in matches where previous.id != match.id {
                     redirects[previous.id] = EventIDRedirect(targetID: match.id, updatedAt: now)

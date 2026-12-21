@@ -142,6 +142,72 @@ final class MajorEventMonitoringTests: XCTestCase {
         }
     }
 
+    func testSplitEventKeepsOneIdentityAndPersistsBothGroups() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = try AppDatabase(path: directory.appendingPathComponent("test.sqlite").path)
+        let now = Date()
+        let original = stored("toutiao", "1", "新一代卫星成功发射", now: now.addingTimeInterval(-10))
+        let changed = stored("baidu", "2", "音乐节开幕", now: now)
+        for report in [original, changed] {
+            try database.save(result: FetchResult(sourceID: report.item.sourceID, boardID: report.item.boardID,
+                fetchedAt: report.lastSeenAt, parserVersion: "fixture", items: [report.item]))
+        }
+        let previous = EventCluster(title: original.item.title, itemIDs: [original.id, changed.id], independentSourceCount: 2,
+                                    materialFingerprint: "previous", updatedAt: now, createdAt: now.addingTimeInterval(-60))
+        try database.save(events: [previous])
+        let model = TrendingAppModel(database: database, transport: NoMonitoringNetwork(), snapshotDirectory: directory,
+                                     automaticCredential: { _ in nil }, automaticProvider: nil)
+        defer { model.stop() }
+
+        XCTAssertEqual(model.events.count, 2)
+        XCTAssertEqual(model.events.first { $0.itemIDs == [original.id] }?.id, previous.id)
+        let other = try XCTUnwrap(model.events.first { $0.itemIDs == [changed.id] })
+        XCTAssertNotEqual(other.id, previous.id)
+        XCTAssertEqual(other.status, "pending-analysis")
+        XCTAssertEqual(try database.events().count, 2)
+        try database.save(events: model.events)
+        let restored = TrendingAppModel(database: database, transport: NoMonitoringNetwork(), snapshotDirectory: directory,
+                                        automaticCredential: { _ in nil }, automaticProvider: nil)
+        defer { restored.stop() }
+        XCTAssertEqual(restored.events.first { $0.itemIDs == [changed.id] }?.id, other.id)
+        XCTAssertEqual(restored.events.first { $0.itemIDs == [original.id] }?.id, previous.id)
+    }
+
+    func testSplitDuringMergePrefersMostSharedReportsAndKeepsLiveLinks() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = try AppDatabase(path: directory.appendingPathComponent("test.sqlite").path)
+        let now = Date()
+        let first = stored("weibo", "1", "音乐节开幕", now: now)
+        let second = stored("toutiao", "2", "卫星发射成功", now: now)
+        let third = stored("news", "3", "卫星发射成功", now: now)
+        let fourth = stored("baidu", "4", "音乐节开幕", now: now)
+        for report in [first, second, third, fourth] {
+            try database.save(result: FetchResult(sourceID: report.item.sourceID, boardID: report.item.boardID,
+                fetchedAt: now, parserVersion: "fixture", items: [report.item]))
+        }
+        let previous = EventCluster(title: first.item.title, itemIDs: [first.id, second.id, third.id], independentSourceCount: 3,
+                                    materialFingerprint: "previous", updatedAt: now, createdAt: now.addingTimeInterval(-60))
+        let separate = EventCluster(title: fourth.item.title, itemIDs: [fourth.id], independentSourceCount: 1,
+                                    materialFingerprint: "separate", updatedAt: now, createdAt: now)
+        try database.save(events: [previous, separate])
+        // A failed refresh can leave a redirect saved ahead of the event snapshot.
+        try database.saveDocument([separate.id: EventIDRedirect(targetID: previous.id, updatedAt: now)], key: "eventIDRedirects")
+
+        let model = TrendingAppModel(database: database, transport: NoMonitoringNetwork(), snapshotDirectory: directory,
+                                     automaticCredential: { _ in nil }, automaticProvider: nil)
+        defer { model.stop() }
+        XCTAssertEqual(model.events.first { $0.itemIDs.contains(second.id) }?.id, previous.id)
+        XCTAssertEqual(model.events.first { $0.itemIDs.contains(first.id) }?.id, separate.id)
+        model.reveal(eventID: separate.id)
+        XCTAssertEqual(model.requestedEventID, separate.id)
+        let redirects = try database.document([UUID: EventIDRedirect].self, key: "eventIDRedirects")
+        XCTAssertNil(redirects?[separate.id])
+    }
+
     func testMergedEventsKeepOldEventLinksResolvable() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
