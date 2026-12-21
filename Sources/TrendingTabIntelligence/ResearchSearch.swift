@@ -40,6 +40,25 @@ public struct ResearchSearchRequest: Sendable {
 
 /// Constructs browser search URLs without exposing search-engine details to the agent.
 public enum ResearchWebSearch {
+    /// Bing can return a script-driven interstitial whose first successful
+    /// navigation has no article. Its "u" field names the publisher's URL.
+    public static func publisherURL(_ url: URL) -> URL? {
+        guard let host = url.host?.lowercased(), host == "bing.com" || host.hasSuffix(".bing.com"),
+              url.path == "/ck/a" else { return url }
+        guard let fields = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              let value = fields.first(where: { $0.name == "u" })?.value, value.utf8.count <= 6_000 else { return nil }
+        let address: String
+        if value.hasPrefix("a1") {
+            var base64 = value.dropFirst(2).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+            base64 += String(repeating: "=", count: (4 - base64.count % 4) % 4)
+            guard let bytes = Data(base64Encoded: base64), let text = String(data: bytes, encoding: .utf8) else { return nil }
+            address = text
+        } else { address = value }
+        guard let target = URL(string: address), ["http", "https"].contains(target.scheme?.lowercased() ?? ""),
+              target.host != nil, target.user == nil, target.password == nil, target.absoluteString.count <= 4096 else { return nil }
+        return target
+    }
+
     public enum Engine: String, Sendable { case baidu, bing, google }
     public struct Destination: Sendable {
         public let url: URL

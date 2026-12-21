@@ -220,9 +220,17 @@ public final class AppDatabase: @unchecked Sendable {
         }
     }
 
-    public func save(events: [EventCluster]) throws {
+    public func save(events: [EventCluster], documents: [String: Data] = [:]) throws {
         try writer.write { database in
+            try Self.saveDocuments(documents, in: database)
             try Self.replaceEvents(events, in: database)
+        }
+    }
+
+    private static func saveDocuments(_ documents: [String: Data], in database: Database) throws {
+        for (key, data) in documents {
+            guard let value = String(data: data, encoding: .utf8) else { throw PersistenceError.invalidDocument }
+            try database.execute(sql: "INSERT INTO documents (key, payload) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET payload = excluded.payload", arguments: [key, value])
         }
     }
 
@@ -338,10 +346,6 @@ public final class AppDatabase: @unchecked Sendable {
         let observationsCutoff = now.addingTimeInterval(-24 * 3600)
         let notificationsCutoff = now.addingTimeInterval(-30 * 24 * 3600)
         let staleItemsCutoff = itemCutoff ?? now.addingTimeInterval(-24 * 3600)
-        let payloads = try documents.mapValues { data -> String in
-            guard let value = String(data: data, encoding: .utf8) else { throw PersistenceError.invalidDocument }
-            return value
-        }
         try writer.write { database in
             try database.execute(
                 sql: "DELETE FROM items WHERE historical = 1 OR last_seen_at < ?",
@@ -350,9 +354,7 @@ public final class AppDatabase: @unchecked Sendable {
             try database.execute(sql: "DELETE FROM observations WHERE fetched_at < ?", arguments: [observationsCutoff])
             try database.execute(sql: "DELETE FROM notifications WHERE created_at < ?", arguments: [notificationsCutoff])
             if let events { try Self.replaceEvents(events, in: database) }
-            for (key, value) in payloads {
-                try database.execute(sql: "INSERT INTO documents (key, payload) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET payload = excluded.payload", arguments: [key, value])
-            }
+            try Self.saveDocuments(documents, in: database)
         }
     }
 }

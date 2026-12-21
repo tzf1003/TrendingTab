@@ -343,33 +343,53 @@ private struct SSEParser {
 }
 
 public enum AssessmentParser {
-    public static func parse(_ text: String, allowedEvidence: Set<String>, allowedTopics: Set<UUID>) throws -> ModelAssessment {
-        guard let root = try? JSONValues.object(ModelJSON.data(text)) else {
+    // Source feeds allow formatted popularity counts. A model score must be
+    // a JSON number so that booleans and signed strings cannot pass a threshold.
+    private struct Scores: Decodable {
+        let importance: Double
+        let confidence: Double
+    }
+
+    public static func parse(_ text: String, allowedEvidence: Set<String>, allowedTopics: Set<UUID>,
+                             requireDefinitionMatch: Bool = false) throws -> ModelAssessment {
+        let data = ModelJSON.data(text)
+        guard let root = try? JSONValues.object(data) else {
             throw SourceFailure.schemaChanged("模型输出不是 JSON")
         }
-        guard let importance = JSONValues.double(root["importance"]), importance.isFinite, (0...100).contains(importance),
-              let confidence = JSONValues.double(root["confidence"]), confidence.isFinite, (0...1).contains(confidence),
-              let summary = JSONValues.string(root["summary"]), !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard root["importance"] != nil, root["confidence"] != nil, root["summary"] != nil else {
             throw SourceFailure.schemaChanged("模型输出缺少必要字段")
+        }
+        guard let scores = try? JSONDecoder().decode(Scores.self, from: data),
+              (0...100).contains(scores.importance), (0...1).contains(scores.confidence),
+              let summary = (root["summary"] as? String)?.trimmedNonEmpty() else {
+            throw SourceFailure.schemaChanged("模型需返回 0–100 的重要度、0–1 的置信度和摘要文本")
         }
         guard let evidence = root["evidenceIDs"] as? [String], !evidence.isEmpty,
               evidence.allSatisfy(allowedEvidence.contains) else {
             throw SourceFailure.schemaChanged("模型引用了未知证据")
         }
         let topics = (root["matchedTopicIDs"] as? [String] ?? []).compactMap(UUID.init).filter(allowedTopics.contains)
-        return ModelAssessment(importance: Int(importance), confidence: confidence, category: JSONValues.string(root["category"]) ?? "未分类", summary: summary, reason: JSONValues.string(root["reason"]) ?? "", evidenceIDs: evidence, matchedTopicIDs: topics)
+        var assessment = ModelAssessment(importance: Int(scores.importance), confidence: scores.confidence, category: JSONValues.string(root["category"]) ?? "未分类", summary: summary, reason: JSONValues.string(root["reason"]) ?? "", evidenceIDs: evidence, matchedTopicIDs: topics)
+        if requireDefinitionMatch || root["matchesDefinition"] != nil {
+            struct Match: Decodable { let matchesDefinition: Bool }
+            guard let match = try? JSONDecoder().decode(Match.self, from: data) else {
+                throw SourceFailure.schemaChanged("模型需明确返回是否符合重大事件定义")
+            }
+            assessment.matchesDefinition = match.matchesDefinition
+        }
+        return assessment
     }
 
     public static func qualifiesAsMajor(_ assessment: ModelAssessment, evidenceSources: [String: String],
                                         authoritativeSources: Set<String>) -> Bool {
         let citedSources = Set(assessment.evidenceIDs.compactMap { evidenceSources[$0] })
-        return qualifiesAsMajor(importance: assessment.importance, confidence: assessment.confidence,
+        return assessment.matchesDefinition != false && qualifiesAsMajor(importance: assessment.importance, confidence: assessment.confidence,
                                 citedSources: citedSources, authoritativeSources: authoritativeSources)
     }
 
     public static func qualifiesAsMajor(importance: Int?, confidence: Double?, citedSources: Set<String>,
                                         authoritativeSources: Set<String>) -> Bool {
-        (importance ?? 0) >= 75 && (confidence ?? 0) >= 0.8 &&
-            (citedSources.count >= 2 || !citedSources.isDisjoint(with: authoritativeSources))
+        MajorEventEligibility.qualifies(importance: importance, confidence: confidence, citedSources: citedSources,
+                                        filter: TabFilter(authoritativeSourceIDs: Array(authoritativeSources)))
     }
 }

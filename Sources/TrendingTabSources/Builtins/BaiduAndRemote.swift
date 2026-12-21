@@ -4,7 +4,7 @@ import TrendingTabCore
 import TrendingTabNetworking
 
 public struct BaiduSourceProvider: SourceProvider {
-    public let descriptor = SourceDescriptor(id: "baidu", title: "百度", category: .hotSearch, homepage: URL(string: "https://top.baidu.com/board")!, parserVersion: "baidu-2026.1", attribution: "页面解析参考 DailyHotApi（MIT）")
+    public let descriptor = SourceDescriptor(id: "baidu", title: "百度", category: .hotSearch, homepage: URL(string: "https://top.baidu.com/board")!, parserVersion: "baidu-2026.2", attribution: "页面解析参考 DailyHotApi（MIT）")
 
     public init() {}
     public func boards() async throws -> [BoardDescriptor] { [BoardDescriptor(id: "baidu.realtime", sourceID: "baidu", title: "热搜", kind: "hot")] }
@@ -30,7 +30,8 @@ public struct BaiduSourceProvider: SourceProvider {
                     guard let title = JSONValues.string(row["word"] ?? row["title"]) else { return nil }
                     let query = JSONValues.string(row["query"]) ?? title
                     let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
-                    return item(board, nativeID: JSONValues.string(row["index"]) ?? "\(offset + 1)", title: title, url: URL(string: "https://www.baidu.com/s?wd=\(encoded)")!, summary: JSONValues.string(row["desc"]), rank: offset + 1, metric: JSONValues.double(row["hotScore"] ?? row["hotTag"]), metricLabel: "热度")
+                    // The index belongs to a rank slot. Use the search URL for topic identity.
+                    return item(board, nativeID: nil, title: title, url: URL(string: "https://www.baidu.com/s?wd=\(encoded)")!, summary: JSONValues.string(row["desc"]), rank: offset + 1, metric: JSONValues.double(row["hotScore"] ?? row["hotTag"]), metricLabel: "热度")
                 }
                 if !parsed.isEmpty { return parsed }
             }
@@ -40,7 +41,7 @@ public struct BaiduSourceProvider: SourceProvider {
         return titles.enumerated().compactMap { offset, element in
             guard let title = try? element.text().trimmedNonEmpty() else { return nil }
             let encoded = title.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? title
-            return item(board, nativeID: "\(offset + 1)", title: title, url: URL(string: "https://www.baidu.com/s?wd=\(encoded)")!, rank: offset + 1)
+            return item(board, nativeID: nil, title: title, url: URL(string: "https://www.baidu.com/s?wd=\(encoded)")!, rank: offset + 1)
         }
     }
 }

@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 
 const server = createServer(async (request, response) => {
   let data = "";
+  request.setEncoding("utf8");
   for await (const part of request) data += part;
   const body = JSON.parse(data);
   if (request.url !== "/v1/chat/completions" || request.headers.authorization !== "Bearer fixture-token") {
@@ -18,8 +19,11 @@ const server = createServer(async (request, response) => {
     response.writeHead(200, { "content-type": "text/event-stream" });
     const finished = body.messages.some((message) => message.role === "tool");
     const mcp = serialized.includes("调用MCP");
+    const oversized = serialized.includes("调用工具 oversize");
+    const badResult = oversized && finished && (serialized.includes("\uFFFD") || !serialized.includes("已截断") ||
+      Buffer.byteLength(JSON.stringify(body.messages.find(m => m.role === "tool").content)) > 101000);
     const delta = finished
-      ? { role: "assistant", content: serialized.includes("来自原生端") || serialized.includes("连接测试已收到工具调用") || (mcp && serialized.includes("mcp-evidence")) ? (serialized.includes("调用工具并引用") ? "工具完成 [E1]" : "工具完成") : "结果错误" }
+      ? { role: "assistant", content: !badResult && (serialized.includes("来自原生端") || serialized.includes("连接测试已收到工具调用") || (mcp && serialized.includes("mcp-evidence"))) ? (serialized.includes("调用工具并引用") ? "工具完成 [E1]" : "工具完成") : "结果错误" }
       : { role: "assistant", tool_calls: [{ index: 0, id: "fixture-call", type: "function",
           function: mcp ? { name: "mcp_call_tool", arguments: JSON.stringify({ serverID: "fixture", toolName: "echo", argumentsJSON: JSON.stringify({ value: "mcp-evidence" }) }) }
             : { name: "open_ai_page", arguments: '{"url":"https://example.com/"}' } }] };

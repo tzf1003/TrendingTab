@@ -1,6 +1,8 @@
 import { createServer } from "node:http";
 
 let submissions = 0;
+let redirectLoopStarted = false;
+let firstSearch = true;
 const server = createServer(async (request, response) => {
   const url = new URL(request.url, "http://localhost");
   if (url.pathname === "/appearance") {
@@ -15,6 +17,38 @@ const server = createServer(async (request, response) => {
       <p><img id="photo" alt="彩色图片" width="120" height="48" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='48'%3E%3Cpath fill='%23f56b45' d='M0 0h60v48H0z'/%3E%3Cpath fill='%232499ee' d='M60 0h60v48H60z'/%3E%3C/svg%3E"></p></article>
       ${url.searchParams.has("frame") ? `<iframe src="http://localhost:${server.address().port}/appearance"></iframe>` : ''}
       <div class="space"></div><script>if(parent!==window)setInterval(()=>parent.postMessage({appearance:getComputedStyle(document.body).backgroundColor},'*'),100)</script></body></html>`);
+    return;
+  }
+  if (url.pathname === "/redirect-loop") {
+    if (url.search || !redirectLoopStarted) {
+      redirectLoopStarted = true;
+      response.writeHead(302, { location: "/redirect-loop?step=" + (Number(url.searchParams.get("step")) + 1) }).end();
+    } else {
+      response.writeHead(200, { "content-type": "text/html" }).end("<main>Story</main>");
+    }
+    return;
+  }
+  if (url.pathname === "/search" || url.pathname === "/confirm-search") {
+    const mode = url.searchParams.get("mode");
+    if (url.pathname === "/search" && mode !== "reload" && !url.searchParams.has("done")) {
+      response.writeHead(302, { location: "/confirm-search" + url.search }).end();
+      return;
+    }
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(`<!doctype html>
+      <title>搜索页面</title><main>搜索内容</main>
+      <script>
+        const params = new URLSearchParams(location.search);
+        const visits = Number(sessionStorage.visits || 0) + 1;
+        sessionStorage.visits = visits;
+        if ((visits < 12 || params.get("mode") === "once") && !sessionStorage.stop && !params.has("done")) {
+          setTimeout(() => {
+            if (params.get("mode") === "reload") return location.reload();
+            if (params.get("mode") === "once") params.set("done", "1");
+            params.set("ts", String(visits));
+            location.replace("/search?" + params);
+          }, 50);
+        }
+      </script>`);
     return;
   }
   if (url.pathname === "/app-redirect") {
@@ -107,6 +141,28 @@ const server = createServer(async (request, response) => {
       }});</script></body></html>`);
     return;
   }
+  if (url.pathname === "/search-stalled") {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+    if (firstSearch) {
+      firstSearch = false;
+      response.write("<!doctype html><html><head><title>搜索</title></head>" + " ".repeat(4096));
+      const timer = setTimeout(() => response.end("<body>没有找到材料</body></html>"), 16000);
+      response.once("close", () => clearTimeout(timer));
+    } else {
+      response.end('<!doctype html><li class="b_algo"><h2><a href="/article">搜索结果已就绪</a></h2></li>');
+    }
+    return;
+  }
+  if (url.pathname === "/article-with-slow-image") {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(
+      '<!doctype html><article>这篇新闻的主要报道已经完整到达。末尾的插图仍在等待响应，正文可以正常阅读。</article><img src="/slow-image">');
+    return;
+  }
+  if (url.pathname === "/slow-image") {
+    const timer = setTimeout(() => response.writeHead(204).end(), 12500);
+    response.once("close", () => clearTimeout(timer));
+    return;
+  }
   if (url.pathname === "/slow") {
     await new Promise(resolve => setTimeout(resolve, 4000));
     if (!response.destroyed) response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end("<html><body>延迟页面</body></html>");
@@ -191,11 +247,54 @@ const server = createServer(async (request, response) => {
   }
   if (url.pathname === "/v1/chat/completions" && request.method === "POST") {
     let data = "";
+    request.setEncoding("utf8");
     for await (const chunk of request) data += chunk;
     const payload = JSON.parse(data);
     const history = payload.messages.filter(message => message.role === "tool");
     let delta;
     let finish;
+    const question = JSON.stringify(payload.messages.findLast(m => m.role === "user")?.content);
+    if (question?.includes("仅核对本次附件") || question?.includes("检查附件复用")) {
+      const attached = question.includes("仅核对本次附件");
+      const valid = !payload.tools?.length && !history.length && question.includes("榜单标题") &&
+        !payload.messages.some(m => m.role === "system" && JSON.stringify(m.content).includes("延迟加载的报道正文")) &&
+        (attached ? question.includes("延迟加载的报道正文") && question.includes("本轮网页")
+                  : !data.includes("延迟加载的报道正文") && data.includes("已核对附件"));
+      const content = valid ? (attached ? "已核对附件" : "只保留了之前的问答") : "材料范围有误";
+      response.writeHead(200, {"content-type": "text/event-stream"});
+      for (const [part, reason] of [[{role: "assistant", content}, null], [{}, "stop"]]) {
+        response.write('data: ' + JSON.stringify({id: "direct", object: "chat.completion.chunk", created: 1, model: "mock",
+          choices: [{index: 0, delta: part, finish_reason: reason}]}) + '\n\n');
+      }
+      response.end("data: [DONE]\n\n");
+      return;
+    }
+    if (payload.messages.some(message => JSON.stringify(message.content).includes("核对动态报道"))) {
+      const user = JSON.stringify(payload.messages.find(message => message.role === "user")?.content);
+      const body = "延迟加载的报道正文";
+      const preloaded = user?.includes(body) && user.includes("[E1]") && user.includes("榜单标题") &&
+        !data.includes("输入区已有内容") && !data.includes("可引用的新闻正文") &&
+        !payload.messages.some(m => m.role === "system" && JSON.stringify(m.content).includes(body));
+      const pageID = String(history[0]?.content).match(/[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}/i)?.[0];
+      const name = ["list_ai_pages", "find_ai_page"][history.length];
+      if (preloaded && name && payload.tools?.some(t => t.function?.name === name)) {
+        const args = history.length === 0 ? {} : {tabID: pageID, query: "延迟"};
+        delta = {role: "assistant", tool_calls: [{index: 0, id: "check-" + history.length, type: "function",
+          function: {name, arguments: JSON.stringify(args)}}]};
+        finish = "tool_calls";
+      } else {
+        delta = {role: "assistant", content: preloaded && String(history.at(-1)?.content).includes(body) ?
+          "原文与查找结果一致 [E1]" : "缺少材料"};
+        finish = "stop";
+      }
+      response.writeHead(200, {"content-type": "text/event-stream"});
+      for (const [part, reason] of [[delta, null], [{}, finish]]) response.write('data: ' + JSON.stringify({
+        id: "fixture", object: "chat.completion.chunk", created: 1, model: "mock",
+        choices: [{ index: 0, delta: part, finish_reason: reason }]
+      }) + '\n\n');
+      response.end("data: [DONE]\n\n");
+      return;
+    }
     if (payload.messages.some(message => JSON.stringify(message.content).includes("研究滚动页面"))) {
       const page = history.map(message => String(message.content)).join('\n').match(/[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}/i)?.[0];
       const name = ["open_ai_page", "scroll_ai_page", "read_ai_page"][history.length];
@@ -256,7 +355,25 @@ const server = createServer(async (request, response) => {
       response.end("data: [DONE]\n\n");
       return;
     }
-    if (history.length === 0) {
+    if (question?.includes("搜索并核对正文")) {
+      const live = question.includes("apple.com");
+      const result = String(history.at(-1)?.content ?? "");
+      const name = ["search_web", "open_search_result", "read_ai_page"][history.length];
+      if (name) {
+        const args = history.length === 0 ? {query: "macOS", timeRange: "day", domain: live ? "apple.com" : undefined} :
+          history.length === 1 ? {resultID: result.match(/结果标识：([0-9a-f-]+)/i)?.[1]} :
+          {tabID: result.match(/页面标识：([0-9a-f-]+)/i)?.[1]};
+        delta = {role: "assistant", tool_calls: [{index: 0, id: "search-" + history.length, type: "function",
+          function: {name, arguments: JSON.stringify(args)}}]};
+        finish = "tool_calls";
+      } else {
+        const citation = result.match(/证据编号：(\[E\d+\])/)?.[1];
+        const valid = citation && result.includes("材料类型：页面可见文字") &&
+          result.includes(live ? "apple.com" : "游客内容");
+        delta = {role: "assistant", content: valid ? "已核对搜索结果的网页正文 " + citation : "正文缺失"};
+        finish = "stop";
+      }
+    } else if (history.length === 0) {
       const currentStory = payload.messages.some(message => JSON.stringify(message.content).includes("研究当前原文"));
       delta = { role: "assistant", tool_calls: [{ index: 0, id: "open", type: "function", function: {
         name: currentStory ? "open_current_story" : "open_ai_page", arguments: JSON.stringify(currentStory ? {} : { url: `http://127.0.0.1:${server.address().port}/article` }) } }] };

@@ -68,7 +68,7 @@ private struct FairAnalysis: AIProvider {
         await order.record("事件")
         let line = prompt.split(separator: "\n").first { $0.hasPrefix("- ") }!
         let id = line.dropFirst(2).components(separatedBy: ": ").first!
-        let payload: [String: Any] = ["importance": 30, "confidence": 0.9, "summary": "测试摘要", "evidenceIDs": [id]]
+        let payload: [String: Any] = ["matchesDefinition": false, "importance": 30, "confidence": 0.9, "summary": "测试摘要", "evidenceIDs": [id]]
         return AIResult(text: String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self),
                         usage: AIUsage(inputTokens: 10, outputTokens: 5, estimated: false), finishReason: "stop")
     }
@@ -91,7 +91,7 @@ private struct HeaderChangeAnalysis: AIProvider {
                   let id = line.dropFirst(2).components(separatedBy: ": ").first, !id.isEmpty else {
                 throw SourceFailure.unavailable("测试材料缺少证据")
             }
-            let payload: [String: Any] = ["importance": 30, "confidence": 0.9, "summary": "测试摘要", "evidenceIDs": [id]]
+            let payload: [String: Any] = ["matchesDefinition": false, "importance": 30, "confidence": 0.9, "summary": "测试摘要", "evidenceIDs": [id]]
             text = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
         }
         return AIResult(text: text, usage: AIUsage(inputTokens: 10, outputTokens: 5, estimated: false), finishReason: "stop")
@@ -110,7 +110,7 @@ private struct PausedHeaderAnalysis: AIProvider {
               let id = line.dropFirst(2).components(separatedBy: ": ").first, !id.isEmpty else {
             throw SourceFailure.unavailable("测试材料缺少证据")
         }
-        let payload: [String: Any] = ["importance": 30, "confidence": 0.9, "summary": "测试摘要", "evidenceIDs": [id]]
+        let payload: [String: Any] = ["matchesDefinition": false, "importance": 30, "confidence": 0.9, "summary": "测试摘要", "evidenceIDs": [id]]
         return AIResult(text: String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self),
                         usage: AIUsage(inputTokens: 10, outputTokens: 5, estimated: false), finishReason: "stop")
     }
@@ -147,6 +147,27 @@ private struct PausedTopicAnalysis: AIProvider {
 
 @MainActor
 final class AutomaticRefreshTests: XCTestCase {
+    func testSleepingCollectionLoopReleasesModelAfterLastOwnerLeaves() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = try AppDatabase(path: directory.appendingPathComponent("test.sqlite").path)
+        var settings = AppSettings.standard
+        settings.automaticCollectionEnabled = false
+        settings.refreshInterval = 3600
+        try database.saveDocument(settings, key: "settings")
+        var owner: TrendingAppModel? = TrendingAppModel(database: database, transport: RefreshFixture(),
+            snapshotDirectory: directory, automaticCredential: { _ in nil }, automaticProvider: nil)
+        weak var model: TrendingAppModel?
+        model = owner
+        owner?.start()
+        await Task.yield()
+        owner = nil
+        for _ in 0..<150 where model != nil { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertNil(model, "The refresh interval must not extend the lifetime of the model")
+        model?.stop()
+    }
+
     func testEditingConnectionPreservesAssignmentAndKeepsCredentialSeparate() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

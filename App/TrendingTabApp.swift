@@ -52,7 +52,7 @@ struct TrendingTabApp: App {
         MenuBarExtra {
             MenuBarMenu(model: model)
         } label: {
-            Label(model.events.filter { $0.status == "major" }.isEmpty ? "热榜" : "热榜 \(model.events.filter { $0.status == "major" }.count)", systemImage: "flame")
+            Label(model.events.filter { $0.status == "major" }.isEmpty ? "热榜" : "热榜 \(model.events.filter { $0.status == "major" }.count)", image: "MenuBarIcon")
         }
         .menuBarExtraStyle(.menu)
 

@@ -17,15 +17,6 @@ struct MajorEventDetailView: View {
         nonEmpty(event.brief?.importanceAnalysis) ?? nonEmpty(event.assessmentReason)
     }
 
-    private var platformCount: Int {
-        var seenURLs = Set<String>()
-        return Set(reports.compactMap { report -> String? in
-            let canonical = NormalizedItem.canonical(report.item.url)
-            guard seenURLs.insert(canonical).inserted else { return nil }
-            return report.item.sourceID
-        }).count
-    }
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
@@ -74,14 +65,14 @@ struct MajorEventDetailView: View {
                 Label("深入分析", systemImage: "sparkles")
             }
             .buttonStyle(.borderedProminent)
-            .accessibilityHint("围绕该事件的全部来源材料提问")
+            .accessibilityHint("围绕该事件的概述和关联报道提问")
         }
     }
 
     @ViewBuilder
     private var eventFacts: some View {
         Label("\(reports.count) 篇报道", systemImage: "newspaper")
-        Label("\(platformCount) 个报道平台", systemImage: "rectangle.3.group")
+        Label("\(event.independentSourceCount) 个独立来源", systemImage: "rectangle.3.group")
         Label("更新于 \(event.updatedAt.formatted(.dateTime.month().day().hour().minute()))", systemImage: "clock")
     }
 
@@ -187,6 +178,9 @@ struct MajorEventDetailView: View {
                     Text("模型置信度：\(Int((confidence * 100).rounded()))%")
                 }
                 Text("材料范围：\(event.evidenceLevel)")
+                if let count = event.assessmentIndependentSourceCount {
+                    Text("判定引用了 \(count) 个独立来源")
+                }
                 if let diagnostic {
                     Text("处理状态：\(diagnostic.message)")
                     if let groupingReason = diagnostic.groupingReason {

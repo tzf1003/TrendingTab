@@ -30,9 +30,18 @@ public struct ResearchEvidenceLedger: Sendable {
     public mutating func register(itemID: String, runID: String, title: String, url: URL,
                                   level: ResearchEvidence.Level, content: String, excerpt: String? = nil, now: Date = .now) -> ResearchEvidence {
         let digest = SHA256.hash(data: Data(content.utf8)).map { String(format: "%02x", $0) }.joined()
-        let record = ResearchEvidence(id: "E\(nextID)", itemID: itemID, runID: runID, title: title,
+        let snippet = String((excerpt ?? content).prefix(2_000))
+        if let existing = records.last(where: {
+            $0.itemID == itemID && $0.runID == runID && $0.url == url && $0.level == level &&
+            $0.contentFingerprint == digest && $0.excerpt == snippet
+        }) { return existing }
+        // IDs remain monotonic so that an expired citation can never point to a new source.
+        if records.lazy.filter({ $0.itemID == itemID }).count >= 128,
+           let oldest = records.firstIndex(where: { $0.itemID == itemID }) { records.remove(at: oldest) }
+        if records.count >= 1024 { records.removeFirst() }
+        let record = ResearchEvidence(id: "E\(nextID)", itemID: itemID, runID: runID, title: String(title.prefix(300)),
                                       url: url, level: level, capturedAt: now, contentFingerprint: digest,
-                                      excerpt: String((excerpt ?? content).prefix(2_000)))
+                                      excerpt: snippet)
         nextID += 1
         records.append(record)
         return record
@@ -41,7 +50,7 @@ public struct ResearchEvidenceLedger: Sendable {
     /// Carries previously read material into a follow-up without mixing conversations.
     /// The bounded text is kept in memory with the ledger and discarded with the session.
     public func followUpContext(itemID: String) -> String {
-        let recent = records.filter { $0.itemID == itemID }.suffix(20)
+        let recent = records.filter { $0.itemID == itemID && !$0.excerpt.isEmpty }.suffix(20)
         var blocks: [String] = []
         var remaining = 12_000
         for record in recent.reversed() {
@@ -52,20 +61,29 @@ public struct ResearchEvidenceLedger: Sendable {
             blocks.append(block)
             remaining -= block.count + 2
         }
-        return blocks.reversed().joined(separator: "\n\n")
+        // The conversation's remaining byte budget can trim the tail again.
+        return blocks.joined(separator: "\n\n")
+    }
+
+    private static let citationPattern = try! NSRegularExpression(pattern: #"\[(E[1-9][0-9]*)\]|【(E[1-9][0-9]*)】"#)
+
+    public static func citationIDs(in text: String) -> [String] {
+        guard text.contains("[E") || text.contains("【E") else { return [] }
+        let range = NSRange(text.startIndex..., in: text)
+        var seen: Set<String> = []
+        var ids = [String]()
+        for match in citationPattern.matches(in: text, range: range) {
+            guard let range = Range(match.range(at: 1), in: text) ?? Range(match.range(at: 2), in: text) else { continue }
+            let id = String(text[range])
+            if seen.insert(id).inserted { ids.append(id) }
+        }
+        return ids
     }
 
     public func citations(in text: String, itemID: String, allowedEvidenceIDs: Set<String>? = nil) -> (valid: [ResearchEvidence], unknown: [String]) {
-        let pattern = #"\[(E[1-9][0-9]*)\]|【(E[1-9][0-9]*)】"#
-        let regex = try! NSRegularExpression(pattern: pattern)
-        let range = NSRange(text.startIndex..., in: text)
-        var seen: Set<String> = []
         var valid: [ResearchEvidence] = []
         var unknown: [String] = []
-        for match in regex.matches(in: text, range: range) {
-            guard let range = Range(match.range(at: 1), in: text) ?? Range(match.range(at: 2), in: text) else { continue }
-            let id = String(text[range])
-            guard seen.insert(id).inserted else { continue }
+        for id in Self.citationIDs(in: text) {
             if allowedEvidenceIDs?.contains(id) != false,
                let record = records.first(where: { $0.id == id && $0.itemID == itemID }) { valid.append(record) }
             else { unknown.append(id) }

@@ -10,6 +10,16 @@ public extension String {
         let value = trimmingCharacters(in: .whitespacesAndNewlines)
         return value.isEmpty ? nil : value
     }
+
+    /// Clip at a character boundary so the result remains valid Unicode, even
+    /// when the byte limit falls inside an emoji or a combining sequence.
+    func boundedUTF8(_ limit: Int) -> String {
+        guard limit > 0 else { return "" }
+        guard utf8.count > limit else { return self }
+        var end = utf8.index(utf8.startIndex, offsetBy: limit)
+        while end > startIndex && end.samePosition(in: self) == nil { end = utf8.index(before: end) }
+        return String(self[..<end])
+    }
 }
 
 public enum TrendingJSON {

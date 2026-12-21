@@ -18,15 +18,21 @@ struct EventCenterView: View {
     @State private var showingEventSource = false
     @State private var initializedMajorEventReader = false
     @AppStorage("research.mode.enabled") private var researchMode = false
-    @StateObject private var browserTools: BrowserToolBroker
-    @StateObject private var browser: BrowserWorkspace
-    @State private var chatDrafts: [SnapshotRow.ID: String] = [:]
+    @ObservedObject private var browserTools: BrowserToolBroker
+    @ObservedObject private var browser: BrowserWorkspace
+    @State private var chatDrafts: [(id: SnapshotRow.ID, text: String)] = []
 
-    init(model: TrendingAppModel) {
+    init(model: TrendingAppModel, browserTools: BrowserToolBroker) {
         self.model = model
-        let workspace = BrowserWorkspace(waitsForInitialViewport: true)
-        _browser = StateObject(wrappedValue: workspace)
-        _browserTools = StateObject(wrappedValue: BrowserToolBroker(workspace: workspace, currentSnapshot: { [weak model] in model?.snapshot }))
+        self.browser = browserTools.workspace
+        self.browserTools = browserTools
+    }
+
+    private var browserIsVisible: Bool { !missingStoryURL && (selectedMajorEvent == nil || showingEventSource) }
+
+    private func revealBrowser() {
+        missingStoryURL = false
+        if selectedMajorEvent != nil { showingEventSource = true }
     }
 
     var body: some View {
@@ -46,10 +52,16 @@ struct EventCenterView: View {
                     researchMode: $researchMode,
                     hasConnection: hasAnalysisConnection,
                     researchRestriction: model.researchUnavailableReason,
-                    send: { text, id in model.sendChatMessage(text, itemID: id, evidenceFallback: fallbackEvidence(for: id), researchContext: browserTools.researchContext(itemID: id), toolHandler: researchHandler(for: id), onRunFinished: { browserTools.finishRun($0) }, evidenceSnapshot: evidenceSnapshot(for: id)) },
-                    retry: { id in model.retryChat(itemID: id, evidenceFallback: fallbackEvidence(for: id), researchContext: browserTools.researchContext(itemID: id), toolHandler: researchHandler(for: id), onRunFinished: { browserTools.finishRun($0) }, evidenceSnapshot: evidenceSnapshot(for: id)) },
-                    openSource: { missingStoryURL = false; browser.openStory($0, inNewTab: true) },
-                    endSession: { id in model.analysisChat.clear(itemID: id); browserTools.endSession(itemID: id) },
+                    visibleTab: browserIsVisible ? browser.selected : nil,
+                    send: { text, id in submit(text, itemID: id) },
+                    retry: { id in submit(nil, itemID: id) },
+                    openSource: { revealBrowser(); browser.openStory($0, inNewTab: true) },
+                    revealBrowser: revealBrowser,
+                    endSession: { id in
+                        model.analysisChat.clear(itemID: id)
+                        browserTools.endSession(itemID: id)
+                        chatDrafts.removeAll { $0.id == id }
+                    },
                     close: { showsChat = false }
                 )
                 .frame(minWidth: 340, idealWidth: 356, maxWidth: 400, maxHeight: .infinity)
@@ -70,7 +82,14 @@ struct EventCenterView: View {
             }
         }
         .onChange(of: displayedRow?.id, initial: true) { _, _ in
+            // Refreshing a ranking must not navigate away from an open article.
             if openedRow == nil, let row = displayedRow { openStory(row) }
+        }
+        .onChange(of: showsChat ? openedRow?.id : nil, initial: true) { _, id in
+            browserTools.presentConversation(id)
+        }
+        .onChange(of: browserIsVisible) { _, visible in
+            if !visible { browserTools.removeAttachment() }
         }
     }
 
@@ -108,7 +127,8 @@ struct EventCenterView: View {
     }
 
     private var selectedMajorEvent: EventCluster? {
-        guard currentTab?.kind == .majorEvents, let row = displayedRow else { return nil }
+        guard currentTab?.kind == .majorEvents, let row = openedRow,
+              currentTab?.rows.contains(where: { $0.id == row.id }) == true else { return nil }
         return event(for: row)
     }
 
@@ -366,7 +386,7 @@ struct EventCenterView: View {
                 .padding(.horizontal, 20)
                 .padding(.top, 12)
             }
-            if let event = selectedMajorEvent, let row = displayedRow {
+            if let event = selectedMajorEvent, let row = openedRow {
                 ZStack {
                     MajorEventDetailView(
                         event: event,
@@ -498,7 +518,10 @@ struct EventCenterView: View {
             showingEventSource = false
         }
         normalizeSelection()
-        if changedTab, let row = sortedRows.first(where: { $0.id == selectedRowID }) { openStory(row) }
+        if changedTab {
+            if let row = displayedRow { openStory(row) }
+            else { openedRow = nil }
+        }
     }
 
     private func normalizeSelection() {
@@ -509,7 +532,7 @@ struct EventCenterView: View {
     }
 
     private func reconcileSelection() {
-        if dismissedRevealToken != model.pendingEventToken {
+        if dismissedRevealToken != model.pendingEventToken, presentedRevealToken != model.pendingEventToken {
             revealRequestedRow()
         }
         if !unresolvedReveal { normalizeSelection() }
@@ -566,8 +589,10 @@ struct EventCenterView: View {
         }
         if rowID != nil || isNewRequest || changedTab { selectedRowID = rowID }
         unresolvedReveal = false
-        if isNewRequest || changedTab, let tab = tabs.first(where: { $0.id == tabID }),
-           let row = tab.rows.first(where: { $0.id == rowID }) ?? tab.rows.first { openStory(row) }
+        if isNewRequest || changedTab {
+            if let row = displayedRow { openStory(row) }
+            else { openedRow = nil }
+        }
     }
 
     private func dismissReveal() {
@@ -626,8 +651,12 @@ struct EventCenterView: View {
     private func chatDraft(for itemID: SnapshotRow.ID?) -> Binding<String> {
         guard let itemID else { return .constant("") }
         return Binding(
-            get: { chatDrafts[itemID, default: ""] },
-            set: { chatDrafts[itemID] = $0.isEmpty ? nil : $0 }
+            get: { chatDrafts.last { $0.id == itemID }?.text ?? "" },
+            set: { text in
+                chatDrafts.removeAll { $0.id == itemID }
+                if !text.isEmpty { chatDrafts.append((itemID, text)) }
+                if chatDrafts.count > 24 { chatDrafts.removeFirst() }
+            }
         )
     }
 
@@ -669,21 +698,25 @@ struct EventCenterView: View {
         showsChat = true
         let session = model.analysisChat.session(for: itemID)
         guard hasAnalysisConnection, session.messages.isEmpty, !session.isStreaming, session.error == nil else { return }
-        model.sendChatMessage(AnalysisConversationView.initialPrompt, itemID: itemID, evidenceFallback: fallbackEvidence(for: itemID),
-                              toolHandler: researchHandler(for: itemID), onRunFinished: { browserTools.finishRun($0) }, evidenceSnapshot: evidenceSnapshot(for: itemID))
+        submit(AnalysisConversationView.initialPrompt, itemID: itemID)
     }
 
-    private func evidenceSnapshot(for itemID: String) -> AnalysisChatModel.EvidenceSnapshot {
-        { Set(browserTools.evidence.records.filter { $0.itemID == itemID }.map(\.id)) }
-    }
-
-    private func researchHandler(for itemID: String) -> AnalysisChatModel.ToolHandler? {
-        guard researchMode, model.analysisChat.supportsResearch else { return nil }
-        let event = event(for: itemID) ?? openedRow.flatMap(event(for:))
-        let eventReport = event.flatMap { reports(for: $0).first }
-        let title = event?.title ?? model.items.first { $0.id == itemID }?.item.title ?? openedRow?.title ?? "热点研究"
-        let storyURL = eventReport?.item.url ?? model.items.first { $0.id == itemID }?.item.url ?? (openedRow?.id == itemID ? openedRow?.url : nil)
-        return { request, runID in try await browserTools.execute(request, runID: runID, itemID: itemID, taskTitle: title, currentStoryURL: storyURL) }
+    private func submit(_ text: String?, itemID: String) {
+        guard let row = openedRow, row.id == itemID, !model.analysisChat.session(for: itemID).isStreaming else { return }
+        let preferred = browserIsVisible ? browser.selected?.webView.url : nil
+        let url = model.analysisStoryURL(for: itemID, preferred: preferred) ?? row.url
+        let inputs = browserTools.chatInputs(itemID: itemID, title: row.title, storyURL: url,
+                                             research: researchMode && model.analysisChat.supportsResearch, retry: text == nil)
+        let fallback = fallbackEvidence(for: itemID)
+        if let text {
+            model.sendChatMessage(text, itemID: itemID, evidenceFallback: fallback, researchContext: inputs.research,
+                                  toolHandler: inputs.handler, pageLoader: inputs.loader, onRunFinished: inputs.finish,
+                                  evidenceSnapshot: inputs.evidenceIDs)
+        } else {
+            model.retryChat(itemID: itemID, evidenceFallback: fallback, researchContext: inputs.research,
+                            toolHandler: inputs.handler, pageLoader: inputs.loader, onRunFinished: inputs.finish,
+                            evidenceSnapshot: inputs.evidenceIDs)
+        }
     }
 }
 
@@ -871,9 +904,11 @@ private struct AnalysisConversationView: View {
     @Binding var researchMode: Bool
     let hasConnection: Bool
     let researchRestriction: String?
+    let visibleTab: BrowserWorkspace.Tab?
     let send: (String, SnapshotRow.ID) -> Void
     let retry: (SnapshotRow.ID) -> Void
     let openSource: (URL) -> Void
+    let revealBrowser: () -> Void
     let endSession: (SnapshotRow.ID) -> Void
     let close: () -> Void
     @State private var confirmingEnd = false
@@ -887,6 +922,7 @@ private struct AnalysisConversationView: View {
                     Text("深度研究").tag(true)
                 }
                 .pickerStyle(.segmented)
+                .disabled(row.map { chat.session(for: $0.id).isStreaming } ?? false)
                 .padding(.horizontal, 16)
                 .padding(.bottom, 10)
                 if researchMode {
@@ -897,14 +933,14 @@ private struct AnalysisConversationView: View {
                             .padding(.horizontal, 16)
                             .padding(.bottom, 10)
                     }
-                    Label("研究会使用应用内的站点登录状态。网页脚本可能未经确认发送后台请求；读取的内容会发送给所选模型。", systemImage: "info.circle")
+                    Label("自动读取原文，按需搜索并复用本对话的研究摘录。研究使用应用内的登录状态，网页脚本可能发出后台请求，读取的内容会发送给所选模型。", systemImage: "info.circle")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 16)
                         .padding(.bottom, 10)
                 } else {
-                    Text("启用深度研究后，可搜索和操作 AI 页面。")
+                    Text("使用新闻材料和近期对话。需要网页正文时，发送前可附上当前网页。")
                         .font(.caption).foregroundStyle(.secondary)
                         .padding(.horizontal, 16).padding(.bottom, 10)
                 }
@@ -926,12 +962,6 @@ private struct AnalysisConversationView: View {
             }
         }
         .background(PaneSurface(role: .inspector))
-        .onDisappear {
-            browserTools.resolvePermission(.deny)
-            browserTools.resolveMCPPermission(false)
-            browserTools.resolveLogin(false)
-            browserTools.resolveAction(false)
-        }
         .confirmationDialog("结束当前对话？", isPresented: $confirmingEnd) {
             if let row { Button("结束对话", role: .destructive) { endSession(row.id) } }
         } message: {
@@ -1015,6 +1045,14 @@ private struct AnalysisConversationView: View {
                         Text("已完成请求：\(session.modelRequests) 次 · \(session.estimatedUsage ? "约 " : "")\(session.usageTokens) tokens")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                    if session.contextShortened {
+                        Label("为适应模型的上下文长度，已省略部分材料或较早的对话。", systemImage: "text.badge.minus")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if session.reducedTools {
+                        Label("当前上下文较小，仅启用部分网页研究工具。", systemImage: "info.circle")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     if !session.activityLog.isEmpty {
                         DisclosureGroup("研究过程（\(session.activityLog.count)）") {
                             VStack(alignment: .leading, spacing: 6) {
@@ -1040,7 +1078,7 @@ private struct AnalysisConversationView: View {
                                 .font(.system(size: 13))
                                 .foregroundStyle(.primary)
                                 .textSelection(.enabled)
-                            if hasConnection && !session.isStreaming {
+                            if hasConnection && session.canRetry {
                                 Button("重试", systemImage: "arrow.clockwise") { retry(row.id) }
                                     .buttonStyle(.bordered)
                                     .disabled(researchBlocked)
@@ -1125,7 +1163,10 @@ private struct AnalysisConversationView: View {
                     .font(.system(size: 12)).foregroundStyle(.secondary)
                 if let message = browserTools.loginMessage { Text(message).font(.caption).foregroundStyle(.secondary) }
                 HStack {
-                    Button(login.requiresAction ? "打开页面" : "打开验证页面") { browserTools.showLoginPage() }
+                    Button(login.requiresAction ? "打开页面" : "打开验证页面") {
+                        revealBrowser()
+                        browserTools.showLoginPage()
+                    }
                     Button("完成并继续") { browserTools.resumeAfterLogin() }
                     Button("取消") { browserTools.resolveLogin(false) }
                 }.controlSize(.small)
@@ -1152,8 +1193,7 @@ private struct AnalysisConversationView: View {
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }.frame(maxHeight: 150)
                 }
-                Text(action.method.hasPrefix("网页输入") ? "确认后填写此输入框。站点可能在输入时发送请求；提交表单将单独确认。" :
-                    (action.method == "网页按钮" ? "确认后网页将执行此按钮及其网站脚本，请核对执行结果。" : "确认后网页将执行此按钮；隐藏字段由网站处理。提交后请核对结果。"))
+                Text(actionExplanation(action.method))
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
                     Button("确认本次操作") { browserTools.resolveAction(true) }
@@ -1161,6 +1201,13 @@ private struct AnalysisConversationView: View {
                 }.controlSize(.small)
             }
         }
+    }
+
+    private func actionExplanation(_ method: String) -> String {
+        if method.hasPrefix("网页输入") { return "确认后填写此输入框。站点可能在输入时发送请求，提交表单将单独确认。" }
+        if method == "展开网页区域" { return "确认后展开该区域，网站脚本可能随即发送请求。请核对页面和操作内容。" }
+        if method == "网页按钮" { return "确认后网页将执行此按钮及其网站脚本，请核对执行结果。" }
+        return "确认后网页将执行此按钮，隐藏字段由网站处理。提交后请核对结果。"
     }
 
     private func mcpPermissionCard(_ permission: BrowserToolBroker.MCPPermissionRequest) -> some View {
@@ -1208,6 +1255,15 @@ private struct AnalysisConversationView: View {
         .disabled(isStreaming)
     }
 
+    private func pageDescription(_ coverage: AnalysisPageMaterial.Coverage) -> String {
+        switch coverage {
+        case .readable(let count): "提问时已附上网页可读文字，共 \(count) 字"
+        case .excerpt(.some(let count)): "提问时已附上网页前 \(count) 字，后面还有内容"
+        case .excerpt(nil): "提问时已附上部分网页文字"
+        case .unavailable: "提问时未取得网页正文"
+        }
+    }
+
     private func messageView(_ message: AnalysisChatMessage, itemID: String) -> some View {
         let isUser = if case .user = message.role { true } else { false }
         let citations = browserTools.evidence.citations(in: message.text, itemID: itemID, allowedEvidenceIDs: message.evidenceIDs)
@@ -1221,6 +1277,10 @@ private struct AnalysisConversationView: View {
                 .lineSpacing(4)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
+            if let coverage = message.initialPage {
+                Label(pageDescription(coverage), systemImage: coverage == .unavailable ? "doc.badge.ellipsis" : "doc.text")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if !isUser && !citations.valid.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(citations.valid) { source in
@@ -1258,13 +1318,23 @@ private struct AnalysisConversationView: View {
     }
 
     private func composer(itemID: SnapshotRow.ID, isStreaming: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let question = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tooLong = question.utf8.count > AnalysisChatModel.maximumQuestionBytes
+        return VStack(alignment: .leading, spacing: 9) {
+            if hasConnection, !isStreaming, let visibleTab, visibleTab.owner == .user {
+                PageAttachmentControl(tab: visibleTab, broker: browserTools, itemID: itemID)
+                    .id(visibleTab.id)
+            }
             TextField("就这条热点提问…", text: $draft, axis: .vertical)
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 14))
                 .lineLimit(2...5)
                 .accessibilityLabel("对话输入")
                 .disabled(!hasConnection)
+            if tooLong {
+                Label("问题过长，请精简后发送。", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
 
             HStack {
                 if !isStreaming, hasConnection, case .assistant? = chat.session(for: itemID).messages.last?.role {
@@ -1278,19 +1348,50 @@ private struct AnalysisConversationView: View {
                     .buttonStyle(.bordered)
                 } else {
                     Button("发送", systemImage: "arrow.up") {
-                        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !text.isEmpty else { return }
-                        send(text, itemID)
+                        guard !question.isEmpty, !tooLong else { return }
+                        send(question, itemID)
                         draft = ""
                     }
                     .keyboardShortcut(.return, modifiers: .command)
                     .buttonStyle(.borderedProminent)
-                    .disabled(!hasConnection || researchBlocked || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!hasConnection || researchBlocked || tooLong || question.isEmpty)
                     .help("发送（⌘↩）")
                 }
             }
         }
         .padding(14)
         .background(SurfacePalette.inspector)
+    }
+}
+
+private struct PageAttachmentControl: View {
+    @ObservedObject var tab: BrowserWorkspace.Tab
+    @ObservedObject var broker: BrowserToolBroker
+    let itemID: String
+    @State private var unavailable = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let page = broker.attachment, page.itemID == itemID, page.tabID == tab.id {
+                HStack {
+                    Label(page.url.host ?? "当前网页", systemImage: "doc.text")
+                        .lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Button("移除", systemImage: "xmark.circle") { broker.removeAttachment() }
+                        .buttonStyle(.borderless)
+                }
+                Text("本次发送会把网页可见正文附给所选模型。").foregroundStyle(.secondary)
+            } else {
+                Button("附上当前网页", systemImage: "paperclip") {
+                    unavailable = broker.selectedPageAttachment(itemID: itemID) == nil
+                }
+                .buttonStyle(.borderless)
+                .disabled(tab.loading || tab.error != nil)
+                .help("仅本次发送网页可见正文，切换或操作页面后需重新选择。")
+                if unavailable { Text("请等待网页加载完成，再附上正文。").foregroundStyle(.secondary) }
+            }
+        }
+        .font(.caption)
+        .onChange(of: tab.address) { _, _ in unavailable = false }
     }
 }
