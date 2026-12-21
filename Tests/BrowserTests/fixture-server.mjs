@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 
 let submissions = 0;
+let redirectLoopStarted = false;
 const server = createServer(async (request, response) => {
   const url = new URL(request.url, "http://localhost");
   if (url.pathname === "/appearance") {
@@ -15,6 +16,38 @@ const server = createServer(async (request, response) => {
       <p><img id="photo" alt="彩色图片" width="120" height="48" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='48'%3E%3Cpath fill='%23f56b45' d='M0 0h60v48H0z'/%3E%3Cpath fill='%232499ee' d='M60 0h60v48H60z'/%3E%3C/svg%3E"></p></article>
       ${url.searchParams.has("frame") ? `<iframe src="http://localhost:${server.address().port}/appearance"></iframe>` : ''}
       <div class="space"></div><script>if(parent!==window)setInterval(()=>parent.postMessage({appearance:getComputedStyle(document.body).backgroundColor},'*'),100)</script></body></html>`);
+    return;
+  }
+  if (url.pathname === "/redirect-loop") {
+    if (url.search || !redirectLoopStarted) {
+      redirectLoopStarted = true;
+      response.writeHead(302, { location: "/redirect-loop?step=" + (Number(url.searchParams.get("step")) + 1) }).end();
+    } else {
+      response.writeHead(200, { "content-type": "text/html" }).end("<main>Story</main>");
+    }
+    return;
+  }
+  if (url.pathname === "/search" || url.pathname === "/confirm-search") {
+    const mode = url.searchParams.get("mode");
+    if (url.pathname === "/search" && mode !== "reload" && !url.searchParams.has("done")) {
+      response.writeHead(302, { location: "/confirm-search" + url.search }).end();
+      return;
+    }
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(`<!doctype html>
+      <title>搜索页面</title><main>搜索内容</main>
+      <script>
+        const params = new URLSearchParams(location.search);
+        const visits = Number(sessionStorage.visits || 0) + 1;
+        sessionStorage.visits = visits;
+        if ((visits < 12 || params.get("mode") === "once") && !sessionStorage.stop && !params.has("done")) {
+          setTimeout(() => {
+            if (params.get("mode") === "reload") return location.reload();
+            if (params.get("mode") === "once") params.set("done", "1");
+            params.set("ts", String(visits));
+            location.replace("/search?" + params);
+          }, 50);
+        }
+      </script>`);
     return;
   }
   if (url.pathname === "/app-redirect") {

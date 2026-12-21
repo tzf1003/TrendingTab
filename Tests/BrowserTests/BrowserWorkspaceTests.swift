@@ -158,6 +158,32 @@ final class BrowserWorkspaceTests: XCTestCase {
         XCTAssertEqual(workspace.viewportSize, CGSize(width: 1024, height: 768))
     }
 
+    func testBaiduDesktopNavigationUsesCompatibleWebKitIdentityOnlyForSearch() async throws {
+        // Cancel before the network request so the test can inspect the configured WebView offline.
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent(), researchURLAllowed: { _ in false })
+        let tab = workspace.newTab(owner: .agent)
+        defer { workspace.close(tab) }
+        func configuredAgent(_ address: String) async throws -> String {
+            workspace.load(try XCTUnwrap(URL(string: address)), in: tab)
+            try await waitUntil { tab.error != nil && !tab.webView.isLoading }
+            return tab.webView.customUserAgent ?? ""
+        }
+
+        for url in ["https://www.baidu.com/", "https://www.baidu.com/s?wd=热点", "https://baidu.com/s?wd=test"] {
+            let agent = try await configuredAgent(url)
+            XCTAssertEqual(tab.pageStyle, .desktop)
+            XCTAssertTrue(agent.contains("Macintosh") && agent.contains("Safari/"))
+            XCTAssertFalse(agent.contains("Mobile/"))
+        }
+        for url in ["https://www.baidu.com.example.org/s", "https://tieba.baidu.com/", "https://www.baidu.com/link?url=1"] {
+            let agent = try await configuredAgent(url)
+            XCTAssertTrue(agent.isEmpty)
+        }
+        workspace.updateViewportSize(CGSize(width: 450, height: 750))
+        let mobile = try await configuredAgent("https://www.baidu.com/s?wd=热点")
+        XCTAssertEqual(mobile, BrowserPageStyle.mobile.userAgent)
+    }
+
     func testAudioStartsMutedAndTogglePreservesPlaybackAndTabIsolation() async throws {
         let (server, base) = try fixture()
         defer { server.terminate() }
@@ -368,6 +394,83 @@ final class BrowserWorkspaceTests: XCTestCase {
         XCTAssertEqual(workspace.selected?.pageStyle, .mobile)
         let header = try await workspace.selected?.webView.evaluateJavaScript("window.receivedAgent") as? String
         XCTAssertEqual(header, BrowserPageStyle.mobile.userAgent)
+    }
+
+    func testAutomaticNavigationCountsOnlyRecentVisitsToTheSameRoute() throws {
+        var detector = NavigationLoopDetector()
+        let start = ContinuousClock.now
+        let search = try XCTUnwrap(URL(string: "https://example.com/search?wd=热点"))
+        XCTAssertFalse(detector.shouldPause(search, now: start))
+        XCTAssertFalse(detector.shouldPause(search, now: start + .seconds(5)))
+        XCTAssertFalse(detector.shouldPause(search, now: start + .seconds(10)))
+        XCTAssertFalse(detector.shouldPause(search, now: start + .seconds(16)))
+        XCTAssertFalse(detector.shouldPause(try XCTUnwrap(URL(string: "https://other.example.com/search")), now: start + .seconds(16)))
+        XCTAssertFalse(detector.shouldPause(try XCTUnwrap(URL(string: "https://example.com/article")), now: start + .seconds(16)))
+        XCTAssertTrue(detector.shouldPause(search, now: start + .seconds(17)))
+        XCTAssertEqual(detector.retryURL, search)
+    }
+
+    func testRetryAfterServerRedirectLoopOpensOriginalStory() async throws {
+        let (server, base) = try fixture()
+        defer { server.terminate() }
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent())
+        let story = base.appendingPathComponent("redirect-loop")
+        let tab = workspace.newTab(url: base.appendingPathComponent("device-article"))
+        defer { workspace.close(tab) }
+        try await waitUntil { tab.finishedRevision > 0 && !tab.webView.isLoading }
+        workspace.load(story, in: tab)
+        try await waitUntil { tab.error != nil && !tab.webView.isLoading }
+        XCTAssertNil(tab.navigationErrorCode)
+        let stopped = tab.navigationRevision
+        workspace.reload(tab)
+        try await waitUntil { tab.finishedRevision > stopped && !tab.webView.isLoading }
+        XCTAssertEqual(tab.webView.url, story)
+        XCTAssertNil(tab.error)
+    }
+
+    func testSearchRedirectLoopPausesOnVisiblePageAndNewStoryLoads() async throws {
+        let (server, base) = try fixture()
+        defer { server.terminate() }
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent())
+        workspace.openStory(try XCTUnwrap(URL(string: "\(base)/search?mode=loop&wd=热点")))
+        let tab = try XCTUnwrap(workspace.selected)
+        defer { workspace.close(tab) }
+
+        try await waitUntil { !tab.webView.isLoading && (tab.error != nil || tab.finishedRevision >= 12) }
+        XCTAssertNotNil(tab.error)
+        XCTAssertEqual(tab.navigationRevision, 3)
+        XCTAssertEqual(tab.webView.url?.path, "/confirm-search")
+        let text = try await tab.webView.evaluateJavaScript("document.querySelector('main').innerText") as? String
+        XCTAssertEqual(text, "搜索内容")
+
+        for keyword in 1...5 {
+            let previous = tab.navigationRevision
+            workspace.openStory(try XCTUnwrap(URL(string: "\(base)/search?mode=once&wd=\(keyword)")))
+            try await waitUntil {
+                tab.finishedRevision > previous && !tab.webView.isLoading && tab.webView.url?.query?.contains("done=1") == true
+            }
+            XCTAssertNil(tab.error)
+        }
+    }
+
+    func testAutomaticReloadStopsAndManualReloadWorks() async throws {
+        let (server, base) = try fixture()
+        defer { server.terminate() }
+        let workspace = BrowserWorkspace(dataStore: .nonPersistent())
+        let tab = workspace.newTab(url: try XCTUnwrap(URL(string: "\(base)/search?mode=reload")))
+        defer { workspace.close(tab) }
+        try await waitUntil { !tab.webView.isLoading && (tab.error != nil || tab.finishedRevision >= 12) }
+        XCTAssertNotNil(tab.error)
+        let stopped = tab.navigationRevision
+        XCTAssertEqual(stopped, 3)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(tab.navigationRevision, stopped)
+
+        _ = try await tab.webView.evaluateJavaScript("sessionStorage.stop = '1'")
+        workspace.reload(tab)
+        try await waitUntil { tab.finishedRevision > stopped && !tab.webView.isLoading }
+        XCTAssertNil(tab.error)
+        XCTAssertEqual(tab.navigationRevision, stopped + 1)
     }
 
     func testApplicationSchemeRedirectPreservesUserArticle() async throws {

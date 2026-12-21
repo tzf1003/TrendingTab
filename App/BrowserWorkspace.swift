@@ -43,6 +43,44 @@ enum BrowserPageStyle: Equatable {
             ? "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
             : nil
     }
+
+    func userAgent(for url: URL?) -> String? {
+        guard self == .desktop, let url, url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(), host == "www.baidu.com" || host == "baidu.com",
+              url.path.isEmpty || url.path == "/" || url.path == "/s" else { return userAgent }
+        // Baidu can return an HTTPS-to-HTTP redirect script for WebKit's bare desktop UA.
+        return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15"
+    }
+}
+
+/// A redirect can change its timestamp or return URL on every trip.
+/// Count visits to the same origin and path within one navigation chain.
+struct NavigationLoopDetector {
+    private var visits: [(route: URL, time: ContinuousClock.Instant)] = []
+    private var startURL: URL?
+    private var pausedRoute: URL?
+
+    var retryURL: URL? { pausedRoute == nil ? nil : startURL }
+
+    mutating func shouldPause(_ url: URL, now: ContinuousClock.Instant = .now) -> Bool {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = parts.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return false }
+        parts.query = nil
+        parts.fragment = nil
+        guard let route = parts.url else { return false }
+        if pausedRoute == route { return true }
+        if pausedRoute != nil { self = Self() }
+
+        visits.removeAll { now - $0.time > .seconds(15) }
+        if visits.isEmpty { startURL = url }
+        if visits.count(where: { $0.route == route }) >= 3 {
+            pausedRoute = route
+            return true
+        }
+        if visits.count == 16 { visits.removeFirst() }
+        visits.append((route, now))
+        return false
+    }
 }
 
 enum ResearchNavigationPolicy {
@@ -144,6 +182,7 @@ final class BrowserWorkspace: NSObject, ObservableObject, WKNavigationDelegate, 
         var researchNavigationPending = false
         var researchLoadLimited = false
         var loadRequestRevision = 0
+        fileprivate var navigationLoop = NavigationLoopDetector()
 
         init(owner: Owner, agentTaskID: String?, webView: WKWebView) {
             self.owner = owner
@@ -200,6 +239,7 @@ final class BrowserWorkspace: NSObject, ObservableObject, WKNavigationDelegate, 
             target = window.contentView?.hitTest(event.locationInWindow)
         }
         guard let target, target === tab.webView || target.isDescendant(of: tab.webView) else { return }
+        if event.type != .scrollWheel { tab.navigationLoop = NavigationLoopDetector() }
         noteUserInteraction(in: tab)
     }
 
@@ -249,17 +289,28 @@ final class BrowserWorkspace: NSObject, ObservableObject, WKNavigationDelegate, 
         }
     }
 
-    private func preparePageStyle(in tab: Tab) {
+    private func preparePageStyle(in tab: Tab, for destination: URL? = nil) {
         tab.pageStyle = tab.preferredPageStyle ?? .initialStyle(for: viewportSize)
-        tab.webView.customUserAgent = tab.pageStyle.userAgent
+        tab.webView.customUserAgent = tab.pageStyle.userAgent(for: destination)
     }
 
     func togglePageStyle(in tab: Tab) {
         guard tabs.contains(where: { $0 === tab }) else { return }
-        noteUserInteraction(in: tab)
         tab.preferredPageStyle = tab.pageStyle.opposite
-        preparePageStyle(in: tab)
-        if tab.webView.url != nil { tab.webView.reload() }
+        preparePageStyle(in: tab, for: tab.navigationLoop.retryURL ?? tab.webView.url)
+        reload(tab)
+    }
+
+    func reload(_ tab: Tab) {
+        guard tabs.contains(where: { $0 === tab }) else { return }
+        noteUserInteraction(in: tab)
+        // A redirect can be stopped before WebKit replaces the previous story.
+        if let original = tab.navigationLoop.retryURL {
+            load(original, in: tab)
+        } else if tab.webView.url != nil {
+            tab.navigationLoop = NavigationLoopDetector()
+            tab.webView.reload()
+        }
     }
 
     func toggleMuted(in tab: Tab) {
@@ -349,7 +400,8 @@ final class BrowserWorkspace: NSObject, ObservableObject, WKNavigationDelegate, 
             return
         }
         tab.error = nil
-        preparePageStyle(in: tab)
+        tab.navigationLoop = NavigationLoopDetector()
+        preparePageStyle(in: tab, for: url)
         tab.webView.load(URLRequest(url: url))
     }
 
@@ -523,8 +575,26 @@ final class BrowserWorkspace: NSObject, ObservableObject, WKNavigationDelegate, 
             decisionHandler(.cancel)
             return
         }
-        guard let tab = tabs.first(where: { $0.webView === webView }), tab.owner == .agent,
-              !tab.userTookControl else { decisionHandler(.allow); return }
+        guard let tab = tabs.first(where: { $0.webView === webView }) else { decisionHandler(.allow); return }
+        if navigationAction.targetFrame?.isMainFrame == true {
+            let type = navigationAction.navigationType
+            if type != .other && type != .reload {
+                tab.navigationLoop = NavigationLoopDetector()
+            } else if let destination = navigationAction.request.url,
+                      (navigationAction.request.httpMethod ?? "GET") == "GET",
+                      webView.url.map({ !Self.isSameDocumentFragment($0, destination) }) ?? true,
+                      tab.navigationLoop.shouldPause(destination) {
+                // Keep the last document visible even if it redirects before didFinish.
+                tab.activeNavigation = nil
+                tab.finishedRevision = tab.navigationRevision
+                tab.researchNavigationPending = false
+                finishResearchLoad(tab)
+                tab.error = "网页反复跳转，已暂停自动刷新。"
+                decisionHandler(.cancel)
+                return
+            }
+        }
+        guard tab.owner == .agent, !tab.userTookControl else { decisionHandler(.allow); return }
         let mainFrame = navigationAction.targetFrame?.isMainFrame ?? true
         if !mainFrame, navigationAction.request.url?.absoluteString == "about:blank" {
             decisionHandler(.allow)
@@ -691,7 +761,7 @@ private struct BrowserTabContent: View {
                 .zIndex(1)
             Divider()
             if let error = tab.error {
-                HStack { Text(error).font(.caption); Spacer(); Button("重试") { workspace.noteUserInteraction(in: tab); tab.webView.reload() } }
+                HStack { Text(error).font(.caption); Spacer(); Button("重试") { workspace.reload(tab) } }
                     .padding(8)
             }
             ZStack {
@@ -718,8 +788,10 @@ private struct BrowserTabContent: View {
             Button { workspace.noteUserInteraction(in: tab); tab.webView.goBack() } label: { Image(systemName: "chevron.left") }.help("后退")
             Button { workspace.noteUserInteraction(in: tab); tab.webView.goForward() } label: { Image(systemName: "chevron.right") }.help("前进")
             Button {
-                workspace.noteUserInteraction(in: tab)
-                if tab.loading { tab.webView.stopLoading() } else { tab.webView.reload() }
+                if tab.loading {
+                    workspace.noteUserInteraction(in: tab)
+                    tab.webView.stopLoading()
+                } else { workspace.reload(tab) }
             } label: {
                 Image(systemName: tab.loading ? "xmark" : "arrow.clockwise")
             }.help("刷新")
@@ -756,7 +828,7 @@ private struct BrowserTabContent: View {
             } label: {
                 Image(systemName: tab.showingReader ? "doc.text.fill" : "doc.text")
             }.disabled(tab.extractingReader).help(tab.showingReader ? "返回原网页" : "阅读模式")
-            Button { if let url = tab.webView.url { NSWorkspace.shared.open(url) } } label: {
+            Button { if let url = tab.navigationLoop.retryURL ?? tab.webView.url { NSWorkspace.shared.open(url) } } label: {
                 Image(systemName: "arrow.up.forward.square")
             }.help("在浏览器中打开")
             if tab.owner == .agent && !tab.userTookControl {
