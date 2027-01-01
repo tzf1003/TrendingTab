@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import TrendingTabCore
 
@@ -160,6 +161,7 @@ public actor AgentBridge {
 
     deinit {
         recoveryTask?.cancel()
+        try? stdin?.close()
         if process?.isRunning == true { process?.terminate() }
     }
 
@@ -331,9 +333,11 @@ public actor AgentBridge {
         stdin = input.fileHandleForWriting
         let handle = output.fileHandleForReading
         let limit = maximumFrame
-        // FileHandle's pipe reads are blocking. Give each process a dedicated
-        // thread so idle runtimes cannot exhaust Swift's cooperative executor.
+        // Pipe reads are blocking. Give each process a dedicated thread so idle
+        // runtimes cannot exhaust Swift's cooperative executor, and drain an
+        // autorelease pool each frame so Foundation objects never accumulate.
         Thread.detachNewThread { [weak self] in
+            defer { try? handle.close() }
             func deliver(_ operation: @escaping @Sendable (AgentBridge) async -> Void) {
                 let delivered = DispatchSemaphore(value: 0)
                 Task { [weak self] in
@@ -344,12 +348,16 @@ public actor AgentBridge {
             }
             do {
                 while true {
-                    guard let header = try Self.readExactly(4, from: handle) else { break }
-                    let length = header.reduce(0) { ($0 << 8) | Int($1) }
-                    guard length > 0, length <= limit, let data = try Self.readExactly(length, from: handle) else {
-                        throw AgentBridgeError.protocolViolation
+                    let received = try autoreleasepool { () -> Bool in
+                        guard let header = try Self.readExactly(4, from: handle) else { return false }
+                        let length = header.reduce(0) { ($0 << 8) | Int($1) }
+                        guard length > 0, length <= limit, let data = try Self.readExactly(length, from: handle) else {
+                            throw AgentBridgeError.protocolViolation
+                        }
+                        deliver { await $0.receive(data, generation: generation) }
+                        return true
                     }
-                    deliver { await $0.receive(data, generation: generation) }
+                    if !received { break }
                 }
                 deliver { await $0.disconnected(error: AgentBridgeError.processExited, generation: generation) }
             } catch {
@@ -359,14 +367,27 @@ public actor AgentBridge {
     }
 
     private nonisolated static func readExactly(_ length: Int, from file: FileHandle) throws -> Data? {
-        var result = Data()
-        while result.count < length {
-            guard let part = try file.read(upToCount: length - result.count), !part.isEmpty else {
-                if result.isEmpty { return nil }
-                throw AgentBridgeError.protocolViolation
+        guard length > 0 else { return Data() }
+        let descriptor = file.fileDescriptor
+        var result = Data(count: length)
+        var offset = 0
+        try result.withUnsafeMutableBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { throw AgentBridgeError.protocolViolation }
+            while offset < length {
+                let count = Darwin.read(descriptor, base.advanced(by: offset), length - offset)
+                if count > 0 {
+                    offset += count
+                } else if count == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
             }
-            result.append(part)
         }
+        if offset == 0 { return nil }
+        guard offset == length else { throw AgentBridgeError.protocolViolation }
         return result
     }
 
@@ -441,6 +462,7 @@ public actor AgentBridge {
         lastSequences.removeAll()
         requestRuns.removeAll()
         toolReplies.removeAll()
+        try? stdin?.close()
         if process?.isRunning == true { process?.terminate() }
         process = nil
         stdin = nil
