@@ -568,4 +568,41 @@ final class MajorEventMonitoringTests: XCTestCase {
             XCTAssertTrue(try XCTUnwrap(model.snapshot?.tabs.first?.coverage).contains("预算不足"))
         }
     }
+
+    func testExpiredEventDiagnosticsArePrunedWhileKeepingActiveFailures() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = try AppDatabase(path: directory.appendingPathComponent("test.sqlite").path)
+        let now = Date()
+        let report = stored("weibo", "1", "活跃事件报道", now: now)
+        try database.save(result: FetchResult(sourceID: report.item.sourceID, boardID: report.item.boardID,
+                                              fetchedAt: report.lastSeenAt, parserVersion: "fixture", items: [report.item]))
+        let activeEvent = EventCluster(title: report.item.title, itemIDs: [report.id], independentSourceCount: 1,
+                                       groupingReason: "单条报道", status: "pending-analysis",
+                                       materialFingerprint: report.id.sha256Prefix, updatedAt: now, createdAt: now)
+        try database.save(events: [activeEvent])
+
+        let staleID = UUID()
+        let staleDiagnostic = EventDiagnostic(
+            id: staleID, stage: "pending-analysis", message: "过期事件",
+            materialIDs: ["weibo:expired"], sourceIDs: ["weibo"], updatedAt: now.addingTimeInterval(-60)
+        )
+        let activeFailure = EventDiagnostic(
+            id: activeEvent.id, stage: "failed", message: "模型输出缺少必要字段",
+            materialIDs: [report.id], sourceIDs: ["weibo"], updatedAt: now.addingTimeInterval(-30)
+        )
+        try database.saveDocument([staleID: staleDiagnostic, activeEvent.id: activeFailure], key: "eventDiagnostics")
+
+        let model = TrendingAppModel(database: database, transport: NoMonitoringNetwork(), snapshotDirectory: directory,
+                                     automaticCredential: { _ in nil }, automaticProvider: nil)
+        defer { model.stop() }
+
+        XCTAssertNil(model.eventDiagnostics[staleID], "Expired event diagnostics must not be retained")
+        XCTAssertEqual(Set(model.eventDiagnostics.keys), Set(model.events.map(\.id)))
+        XCTAssertEqual(model.eventDiagnostics[activeEvent.id]?.stage, "failed")
+        let persisted = try XCTUnwrap(database.document([UUID: EventDiagnostic].self, key: "eventDiagnostics"))
+        XCTAssertNil(persisted[staleID])
+        XCTAssertEqual(Set(persisted.keys), Set(model.events.map(\.id)))
+    }
 }

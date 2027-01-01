@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 import TrendingTabCore
@@ -547,5 +548,102 @@ final class AgentBridgeTests: XCTestCase {
             let outcome = try await tester.test(kind, connection: connection, credential: "fixture-token")
             XCTAssertTrue(outcome.contains("成功"), outcome)
         }
+    }
+
+    func testBridgeStreamingDoesNotLeakPipeReadBuffers() async throws {
+        let python = "/usr/bin/python3"
+        guard FileManager.default.isExecutableFile(atPath: python) else {
+            throw XCTSkip("Python 3 is required to run the pipe buffer leak test.")
+        }
+        let script = FileManager.default.temporaryDirectory.appendingPathComponent("bridge-leak-\(UUID().uuidString).py")
+        try """
+        import json, struct, sys
+
+        stdin = sys.stdin.buffer
+        stdout = sys.stdout.buffer
+
+        def read_exact(n):
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = stdin.read(n - len(buf))
+                if not chunk:
+                    return None
+                buf.extend(chunk)
+            return bytes(buf)
+
+        def send_frame(obj):
+            body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+            stdout.write(struct.pack(">I", len(body)))
+            stdout.write(body)
+
+        while True:
+            header = read_exact(4)
+            if not header:
+                break
+            length = struct.unpack(">I", header)[0]
+            payload = read_exact(length)
+            if not payload:
+                break
+            req = json.loads(payload.decode("utf-8"))
+            if req.get("method") != "run":
+                continue
+            params = req["params"]
+            run_id = params["runID"]
+            count = int(params["prompt"])
+            for seq in range(1, count + 1):
+                send_frame({
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {"runID": run_id, "sequence": seq, "type": "text_delta", "text": "a"}
+                })
+            send_frame({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {"runID": run_id, "sequence": count + 1, "type": "completed"}
+            })
+            stdout.flush()
+        """.write(to: script, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: script) }
+
+        func physicalFootprint() -> UInt64 {
+            var info = task_vm_info_data_t()
+            var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<integer_t>.stride)
+            let result = withUnsafeMutablePointer(to: &info) { pointer in
+                pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+                }
+            }
+            XCTAssertEqual(result, KERN_SUCCESS)
+            return info.phys_footprint
+        }
+
+        let bridge = AgentBridge(executableURL: URL(fileURLWithPath: python), scriptURL: script)
+        let connection = AIConnection(name: "Fixture", kind: .openAIChat,
+                                      baseURL: URL(string: "https://example.com/v1")!,
+                                      model: "mock", credentialAccount: "fixture")
+
+        func consume(frames: Int) async throws {
+            let stream = try await bridge.run(sessionID: "leak-check", connection: connection,
+                                              credential: "fixture", prompt: "\(frames)", system: "test", ephemeral: true)
+            var deltas = 0
+            for try await event in stream where event.type == "text_delta" {
+                deltas += 1
+            }
+            XCTAssertEqual(deltas, frames)
+        }
+
+        // Warm up the bridge process and Swift concurrency executor.
+        try await consume(frames: 50)
+        let before = physicalFootprint()
+
+        // 3,000 frames = 6,002 pipe reads. Without autoreleasepool / direct POSIX read,
+        // NSConcreteFileHandle leaks ~8 KB per read (~48 MB total) while the reader thread stays alive.
+        try await consume(frames: 3_000)
+        let after = physicalFootprint()
+        let growth = after > before ? after - before : 0
+        withExtendedLifetime(bridge) { }
+
+        XCTAssertLessThan(growth, 16 * 1024 * 1024,
+                          "Streaming 3,000 frames grew physical footprint by \(growth) bytes while the bridge remained alive")
     }
 }

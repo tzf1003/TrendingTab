@@ -1199,14 +1199,15 @@ public final class TrendingAppModel: ObservableObject {
 
     private func diagnosticsForEvents(_ events: [EventCluster], now: Date, keepFailures: Bool,
                                       filter: TabFilter) -> [UUID: EventDiagnostic] {
-        let cutoff = now.addingTimeInterval(-7 * 24 * 3600)
-        var updated = eventDiagnostics.filter { $0.value.updatedAt >= cutoff }
+        var updated: [UUID: EventDiagnostic] = [:]
+        updated.reserveCapacity(events.count)
         let byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for event in events {
             let reports = event.itemIDs.compactMap { byID[$0] }
             let materialIDs = reports.map(\.id).sorted()
-            if keepFailures, let previous = updated[event.id], previous.stage == "failed", event.status == "pending-analysis",
+            if keepFailures, let previous = eventDiagnostics[event.id], previous.stage == "failed", event.status == "pending-analysis",
                previous.materialIDs == materialIDs {
+                updated[event.id] = previous
                 continue
             }
             let state = eventDiagnosticState(for: event, rule: filter)
